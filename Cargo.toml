@@ -1,6 +1,6 @@
 [package]
 name = "incinerator"
-version = "0.1.25"
+version = "0.1.26"
 edition = "2024"
 authors = ["incinerator@protocol4.trade"]
 description = "A CLI tool to track how much money you're burning through tokens across Cline, Claude Code, and Gemini CLI"
@@ -42,7 +42,7 @@ lto = "thin"
 # Config for 'cargo dist'
 [workspace.metadata.dist]
 # The preferred cargo-dist-version to use in CI (Cargo.toml SemVer syntax)
-cargo-dist-version = "0.32.0"
+cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
 # Allow manual modifications to the CI workflow file
