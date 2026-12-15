@@ -323,7 +323,7 @@ impl App {
         .map_err(io::Error::other)?;
 
         for provider in Provider::all() {
-            if let Some(path) = provider.storage_path() {
+            for path in provider.storage_paths() {
                 if path.exists() {
                     let _ = watcher.watch(&path, RecursiveMode::Recursive);
                 }
