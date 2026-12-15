@@ -6,7 +6,9 @@ use crate::claude::{ClaudeStats, get_claude_storage_path, run_claude_report};
 use crate::cline::{ClineStats, get_cline_storage_path, run_cline_report};
 use crate::codex::{CodexStats, get_codex_storage_path, run_codex_report};
 use crate::colors::*;
-use crate::copilot::{CopilotStats, get_copilot_storage_path, run_copilot_report};
+use crate::copilot::{
+    CopilotStats, get_copilot_cli_storage_path, get_copilot_storage_path, run_copilot_report,
+};
 use crate::format::{format_float_with_commas, format_int_with_commas};
 use crate::gemini::{GeminiStats, get_gemini_storage_path, run_gemini_report};
 use crate::languages::LanguageAnalyzer;
@@ -55,16 +57,19 @@ impl Provider {
         ]
     }
 
-    pub fn storage_path(&self) -> Option<PathBuf> {
+    pub fn storage_paths(&self) -> Vec<PathBuf> {
         match self {
-            Provider::Cline => get_cline_storage_path(),
-            Provider::ClaudeCode => get_claude_storage_path(),
-            Provider::GeminiCLI => get_gemini_storage_path(),
-            Provider::Zed => get_zed_db_path(),
-            Provider::Copilot => get_copilot_storage_path(),
-            Provider::Opencode => get_opencode_db_path(),
-            Provider::Antigravity => get_antigravity_storage_path(),
-            Provider::Codex => get_codex_storage_path(),
+            Provider::Cline => get_cline_storage_path().into_iter().collect(),
+            Provider::ClaudeCode => get_claude_storage_path().into_iter().collect(),
+            Provider::GeminiCLI => get_gemini_storage_path().into_iter().collect(),
+            Provider::Zed => get_zed_db_path().into_iter().collect(),
+            Provider::Copilot => [get_copilot_storage_path(), get_copilot_cli_storage_path()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            Provider::Opencode => get_opencode_db_path().into_iter().collect(),
+            Provider::Antigravity => get_antigravity_storage_path().into_iter().collect(),
+            Provider::Codex => get_codex_storage_path().into_iter().collect(),
         }
     }
 }

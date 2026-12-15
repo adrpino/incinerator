@@ -1,12 +1,18 @@
-use chrono::{DateTime, Local};
-use std::collections::{BTreeMap, HashMap};
+use chrono::{DateTime, Local, NaiveDateTime};
+use rayon::prelude::*;
+use rusqlite::{Connection, OpenFlags};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::colors::*;
 use crate::format::{format_float_with_commas, format_int_with_commas};
+use crate::languages::LanguageAnalyzer;
 use crate::pricing::get_pricing;
 use crate::viz::{TokenStats, print_cost_bar, print_token_bar};
+
+/// 1 AIU = $0.01 = 1e9 nano-AIU, so 1 nano-AIU = $1e-11.
+const NANO_AIU_TO_USD: f64 = 1e-11;
 
 #[derive(Default, Clone, Debug)]
 pub struct CopilotStats {
@@ -17,7 +23,7 @@ pub struct CopilotStats {
     pub monthly_stats: BTreeMap<String, TokenStats>,
     pub model_stats: HashMap<String, TokenStats>,
     pub threads_found: usize,
-    pub languages: crate::languages::LanguageAnalyzer,
+    pub languages: LanguageAnalyzer,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -52,45 +58,31 @@ pub fn get_copilot_storage_path() -> Option<PathBuf> {
     Some(path)
 }
 
-pub fn get_copilot_files() -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let base_dir = match get_copilot_storage_path() {
-        Some(d) => d,
-        None => return files,
-    };
-
-    // 1. Scan workspaceStorage/*/chatSessions/*.jsonl
-    if base_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&base_dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    let chat_sessions_dir = entry.path().join("chatSessions");
-                    if chat_sessions_dir.is_dir() {
-                        if let Ok(session_files) = std::fs::read_dir(chat_sessions_dir) {
-                            for s_file in session_files.flatten() {
-                                if s_file.path().extension().and_then(|e| e.to_str())
-                                    == Some("jsonl")
-                                {
-                                    files.push(s_file.path());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+pub fn get_copilot_cli_storage_path() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("COPILOT_HOME") {
+        if !custom.is_empty() {
+            return Some(PathBuf::from(custom));
         }
     }
+    Some(dirs::home_dir()?.join(".copilot"))
+}
 
-    // 2. Scan globalStorage/emptyWindowChatSessions/*.jsonl
-    if let Some(user_dir) = base_dir.parent() {
-        let empty_window_dir = user_dir
-            .join("globalStorage")
-            .join("emptyWindowChatSessions");
-        if empty_window_dir.is_dir() {
-            if let Ok(session_files) = std::fs::read_dir(empty_window_dir) {
-                for s_file in session_files.flatten() {
-                    if s_file.path().extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                        files.push(s_file.path());
+fn collect_copilot_cli_files(cli_dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let db_path = cli_dir.join("session-store.db");
+    if db_path.is_file() {
+        files.push(db_path);
+        return files;
+    }
+
+    let session_state_dir = cli_dir.join("session-state");
+    if session_state_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&session_state_dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    let events_path = entry.path().join("events.jsonl");
+                    if events_path.is_file() {
+                        files.push(events_path);
                     }
                 }
             }
@@ -100,13 +92,249 @@ pub fn get_copilot_files() -> Vec<PathBuf> {
     files
 }
 
+pub fn get_copilot_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+
+    if let Some(base_dir) = get_copilot_storage_path() {
+        // 1. Scan workspaceStorage/*/chatSessions/*.jsonl
+        if base_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&base_dir) {
+                for entry in entries.flatten() {
+                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        let chat_sessions_dir = entry.path().join("chatSessions");
+                        if chat_sessions_dir.is_dir() {
+                            if let Ok(session_files) = std::fs::read_dir(chat_sessions_dir) {
+                                for s_file in session_files.flatten() {
+                                    if s_file.path().extension().and_then(|e| e.to_str())
+                                        == Some("jsonl")
+                                    {
+                                        files.push(s_file.path());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Scan globalStorage/emptyWindowChatSessions/*.jsonl
+        if let Some(user_dir) = base_dir.parent() {
+            let empty_window_dir = user_dir
+                .join("globalStorage")
+                .join("emptyWindowChatSessions");
+            if empty_window_dir.is_dir() {
+                if let Ok(session_files) = std::fs::read_dir(empty_window_dir) {
+                    for s_file in session_files.flatten() {
+                        if s_file.path().extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                            files.push(s_file.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Scan Copilot CLI storage (~/.copilot/session-store.db or session-state/*/events.jsonl)
+    if let Some(cli_dir) = get_copilot_cli_storage_path() {
+        files.extend(collect_copilot_cli_files(&cli_dir));
+    }
+
+    files
+}
+
+fn normalize_copilot_model(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        "copilot/unknown".to_string()
+    } else if trimmed.starts_with("copilot/") {
+        trimmed.to_string()
+    } else {
+        format!("copilot/{}", trimmed)
+    }
+}
+
+fn parse_copilot_cli_timestamp(
+    ts: Option<&str>,
+    fallback_date: &str,
+    fallback_month: &str,
+) -> (String, String) {
+    if let Some(raw) = ts {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+            let dt_local: DateTime<Local> = dt.with_timezone(&Local);
+            return (
+                dt_local.format("%Y-%m-%d").to_string(),
+                dt_local.format("%Y-%m").to_string(),
+            );
+        }
+        if let Ok(naive) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
+            let dt_local: DateTime<Local> = naive.and_utc().with_timezone(&Local);
+            return (
+                dt_local.format("%Y-%m-%d").to_string(),
+                dt_local.format("%Y-%m").to_string(),
+            );
+        }
+    }
+    (fallback_date.to_string(), fallback_month.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_copilot_cli_usage(
+    local: &mut CopilotStats,
+    model: &str,
+    raw_in_tokens: i64,
+    out_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    total_nano_aiu: Option<i64>,
+    timestamp: Option<&str>,
+    fallback_date: &str,
+    fallback_month: &str,
+) {
+    if raw_in_tokens == 0 && out_tokens == 0 && cache_read_tokens == 0 && cache_write_tokens == 0 {
+        return;
+    }
+
+    // Copilot CLI reports input_tokens inclusive of cache_read + cache_write.
+    let uncached_in = (raw_in_tokens - cache_read_tokens - cache_write_tokens).max(0);
+    let model_name = normalize_copilot_model(model);
+    let (date_key, month_key) =
+        parse_copilot_cli_timestamp(timestamp, fallback_date, fallback_month);
+
+    let cost = match total_nano_aiu {
+        Some(nano_aiu) if nano_aiu > 0 => nano_aiu as f64 * NANO_AIU_TO_USD,
+        _ => {
+            let pricing = get_pricing(&model_name, raw_in_tokens);
+            (uncached_in as f64 / 1_000_000.0 * pricing.input)
+                + (out_tokens as f64 / 1_000_000.0 * pricing.output)
+                + (cache_read_tokens as f64 / 1_000_000.0 * pricing.cache_read)
+                + (cache_write_tokens as f64 / 1_000_000.0 * pricing.cache_write)
+        }
+    };
+
+    let entry = TokenStats {
+        in_tokens: uncached_in,
+        out_tokens,
+        cache_read_tokens,
+        cache_create_tokens: cache_write_tokens,
+    };
+
+    *local.daily_costs.entry(date_key.clone()).or_insert(0.0) += cost;
+    *local.monthly_costs.entry(month_key.clone()).or_insert(0.0) += cost;
+    local.total_cost += cost;
+
+    local.daily_stats.entry(date_key).or_default().add(&entry);
+    local
+        .monthly_stats
+        .entry(month_key)
+        .or_default()
+        .add(&entry);
+    local.model_stats.entry(model_name).or_default().add(&entry);
+}
+
+fn open_copilot_cli_db(db_path: &Path) -> Option<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags)
+        .or_else(|_| Connection::open(db_path))
+        .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(250));
+    Some(conn)
+}
+
+pub fn parse_copilot_cli_db(db_path: &Path) -> CopilotStats {
+    let mut local = CopilotStats::default();
+    let Some(conn) = open_copilot_cli_db(db_path) else {
+        return local;
+    };
+
+    let mut stmt = match conn.prepare(
+        "SELECT
+            session_id,
+            model,
+            COALESCE(input_tokens, 0),
+            COALESCE(output_tokens, 0),
+            COALESCE(cache_read_tokens, 0),
+            COALESCE(cache_write_tokens, 0),
+            total_nano_aiu,
+            created_at
+         FROM assistant_usage_events",
+    ) {
+        Ok(s) => s,
+        Err(_) => return local,
+    };
+
+    let mtime = std::fs::metadata(db_path)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| SystemTime::now());
+    let fallback_dt: DateTime<Local> = mtime.into();
+    let fallback_date = fallback_dt.format("%Y-%m-%d").to_string();
+    let fallback_month = fallback_dt.format("%Y-%m").to_string();
+
+    let rows = match stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+        ))
+    }) {
+        Ok(r) => r,
+        Err(_) => return local,
+    };
+
+    let mut sessions = HashSet::new();
+    for row in rows.flatten() {
+        let (
+            session_id,
+            model,
+            raw_in,
+            out_tokens,
+            cache_read,
+            cache_write,
+            total_nano_aiu,
+            created_at,
+        ) = row;
+        sessions.insert(session_id);
+        record_copilot_cli_usage(
+            &mut local,
+            &model,
+            raw_in,
+            out_tokens,
+            cache_read,
+            cache_write,
+            total_nano_aiu,
+            created_at.as_deref(),
+            &fallback_date,
+            &fallback_month,
+        );
+    }
+
+    local.threads_found = sessions.len();
+    local
+}
+
 pub fn parse_copilot_file(file_path: &Path) -> CopilotStats {
+    if file_path.extension().and_then(|e| e.to_str()) == Some("db") {
+        return parse_copilot_cli_db(file_path);
+    }
+
     let mut local = CopilotStats::default();
 
     let content = match std::fs::read_to_string(file_path) {
         Ok(c) => c,
         Err(_) => return local,
     };
+
+    let mtime = std::fs::metadata(file_path)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| SystemTime::now());
+    let fallback_dt: DateTime<Local> = mtime.into();
+    let fallback_date_key = fallback_dt.format("%Y-%m-%d").to_string();
+    let fallback_month_key = fallback_dt.format("%Y-%m").to_string();
 
     let mut requests: BTreeMap<usize, RequestState> = BTreeMap::new();
     let mut default_model: Option<String> = None;
@@ -127,6 +355,50 @@ pub fn parse_copilot_file(file_path: &Path) -> CopilotStats {
         };
 
         valid_file_parsed = true;
+
+        if val.get("type").and_then(|t| t.as_str()) == Some("session.usage_record") {
+            if let Some(usage) = val.get("data").and_then(|d| d.get("usage")) {
+                let model = usage
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown");
+                let raw_in = usage
+                    .get("inputTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let out_tokens = usage
+                    .get("outputTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let cache_read = usage
+                    .get("cacheReadTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let cache_write = usage
+                    .get("cacheWriteTokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let total_nano_aiu = usage
+                    .get("copilotUsage")
+                    .and_then(|c| c.get("totalNanoAiu"))
+                    .and_then(|v| v.as_i64());
+                let ts = val.get("timestamp").and_then(|t| t.as_str());
+
+                record_copilot_cli_usage(
+                    &mut local,
+                    model,
+                    raw_in,
+                    out_tokens,
+                    cache_read,
+                    cache_write,
+                    total_nano_aiu,
+                    ts,
+                    &fallback_date_key,
+                    &fallback_month_key,
+                );
+            }
+            continue;
+        }
 
         let kind = val.get("kind").and_then(|k| k.as_i64());
         let k_arr = val.get("k").and_then(|k| k.as_array());
@@ -384,13 +656,6 @@ pub fn parse_copilot_file(file_path: &Path) -> CopilotStats {
 
     local.threads_found = 1;
 
-    let mtime = std::fs::metadata(file_path)
-        .and_then(|m| m.modified())
-        .unwrap_or_else(|_| SystemTime::now());
-    let fallback_dt: DateTime<Local> = mtime.into();
-    let fallback_date_key = fallback_dt.format("%Y-%m-%d").to_string();
-    let fallback_month_key = fallback_dt.format("%Y-%m").to_string();
-
     for (_idx, state) in requests {
         let in_tokens = state.prompt_tokens;
         let out_tokens = state.output_tokens;
@@ -492,9 +757,6 @@ pub fn merge_copilot_stats(mut a: CopilotStats, b: CopilotStats) -> CopilotStats
 }
 
 pub fn run_copilot_report() -> Option<(CopilotStats, f64)> {
-    use rayon::prelude::*;
-    use std::time::Instant;
-
     let start_time = Instant::now();
     let session_files = get_copilot_files();
     if session_files.is_empty() {
@@ -624,6 +886,22 @@ pub fn print_copilot_report(global_stats: &CopilotStats, parsing_time: f64, dail
         format_int_with_commas(total_tokens.out_tokens),
         TERM_RESET
     );
+    if total_tokens.cache_read_tokens > 0 {
+        println!(
+            "  {}Cache Read:   {:>12}{}",
+            TERM_YELLOW,
+            format_int_with_commas(total_tokens.cache_read_tokens),
+            TERM_RESET
+        );
+    }
+    if total_tokens.cache_create_tokens > 0 {
+        println!(
+            "  {}Cache Create: {:>12}{}",
+            TERM_CYAN,
+            format_int_with_commas(total_tokens.cache_create_tokens),
+            TERM_RESET
+        );
+    }
     println!(
         "  {}Total:        {:>12}{}",
         TERM_BOLD,
@@ -648,8 +926,9 @@ pub fn print_copilot_report(global_stats: &CopilotStats, parsing_time: f64, dail
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
     use std::io::Write;
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, tempdir};
 
     #[test]
     fn test_copilot_parser_basic() {
@@ -878,5 +1157,292 @@ mod tests {
         assert_eq!(stats.daily_stats.get(&date_key).unwrap().in_tokens, 300);
         assert_eq!(stats.daily_stats.get(&date_key).unwrap().out_tokens, 150);
         assert!(stats.model_stats.contains_key("copilot/kimi-k3"));
+    }
+
+    fn create_synthetic_cli_db(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE assistant_usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn_index INTEGER,
+                model TEXT NOT NULL,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                total_nano_aiu INTEGER,
+                created_at TEXT
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn test_copilot_cli_db_basic_and_cache_subtraction() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("session-store.db");
+        let conn = create_synthetic_cli_db(&db_path);
+
+        // Synthetic event 1: gemini-4-neon with cache_read
+        // input_tokens=25000 includes cache_read=20000 -> uncached_in=5000
+        // total_nano_aiu=2_550_000_000 -> $0.0255
+        conn.execute(
+            "INSERT INTO assistant_usage_events
+                (session_id, turn_index, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_nano_aiu, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                "sess-alpha-001",
+                0,
+                "gemini-4-neon",
+                25000_i64,
+                500_i64,
+                20000_i64,
+                0_i64,
+                2_550_000_000_i64,
+                "2026-10-10T12:00:00.000Z"
+            ],
+        )
+        .unwrap();
+
+        // Synthetic event 2: claude-sonnet-5.5 with cache_write in a second session on another day
+        // input_tokens=10000 includes cache_write=9500 -> uncached_in=500
+        // total_nano_aiu=3_475_000_000 -> $0.03475
+        conn.execute(
+            "INSERT INTO assistant_usage_events
+                (session_id, turn_index, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_nano_aiu, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                "sess-beta-002",
+                0,
+                "claude-sonnet-5.5",
+                10000_i64,
+                100_i64,
+                0_i64,
+                9500_i64,
+                3_475_000_000_i64,
+                "2026-10-12T15:30:00.000Z"
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Verify parse_copilot_file dispatches .db files to parse_copilot_cli_db
+        let stats = parse_copilot_file(&db_path);
+        assert_eq!(stats.threads_found, 2);
+
+        let neon = stats
+            .model_stats
+            .get("copilot/gemini-4-neon")
+            .expect("copilot/gemini-4-neon present");
+        assert_eq!(neon.in_tokens, 5000);
+        assert_eq!(neon.out_tokens, 500);
+        assert_eq!(neon.cache_read_tokens, 20000);
+        assert_eq!(neon.cache_create_tokens, 0);
+
+        let sonnet = stats
+            .model_stats
+            .get("copilot/claude-sonnet-5.5")
+            .expect("copilot/claude-sonnet-5.5 present");
+        assert_eq!(sonnet.in_tokens, 500);
+        assert_eq!(sonnet.out_tokens, 100);
+        assert_eq!(sonnet.cache_read_tokens, 0);
+        assert_eq!(sonnet.cache_create_tokens, 9500);
+
+        // $0.0255 + $0.03475 = $0.06025
+        assert!((stats.total_cost - 0.06025).abs() < 1e-9);
+        assert_eq!(stats.daily_stats.len(), 2);
+        assert_eq!(stats.monthly_costs.len(), 1);
+    }
+
+    #[test]
+    fn test_copilot_cli_db_fallback_pricing_and_edge_cases() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("session-store.db");
+        let conn = create_synthetic_cli_db(&db_path);
+
+        // Row with NULL total_nano_aiu and SQLite datetime format -> falls back to pricing.rs
+        conn.execute(
+            "INSERT INTO assistant_usage_events
+                (session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_nano_aiu, created_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5)",
+            params![
+                "sess-gamma-003",
+                "gemini-4-neon",
+                100_000_i64,
+                10_000_i64,
+                "2026-10-15 12:30:00"
+            ],
+        )
+        .unwrap();
+
+        // Row where cache_read exceeds input_tokens -> uncached_in clamped to 0 (no underflow)
+        conn.execute(
+            "INSERT INTO assistant_usage_events
+                (session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_nano_aiu, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                "sess-gamma-003",
+                "copilot/gemini-4-neon",
+                500_i64,
+                50_i64,
+                1000_i64,
+                0_i64,
+                0_i64,
+                "2026-10-15T12:35:00Z"
+            ],
+        )
+        .unwrap();
+
+        // Zero-token row should be skipped
+        conn.execute(
+            "INSERT INTO assistant_usage_events
+                (session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_nano_aiu, created_at)
+             VALUES (?1, ?2, 0, 0, 0, 0, NULL, ?3)",
+            params!["sess-gamma-003", "gemini-4-neon", "2026-10-15T12:36:00Z"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let stats = parse_copilot_cli_db(&db_path);
+        assert_eq!(stats.threads_found, 1);
+
+        let neon = stats.model_stats.get("copilot/gemini-4-neon").unwrap();
+        assert_eq!(neon.in_tokens, 100_000);
+        assert_eq!(neon.out_tokens, 10_050);
+        assert_eq!(neon.cache_read_tokens, 1000);
+        // pricing.rs for gemini-4-neon: input=$3/1M, output=$15/1M, cache_read=$0.15/1M
+        // Row 1: 0.1 * 3.0 + 0.01 * 15.0 = 0.45
+        // Row 2: 0 + 0.00005 * 15.0 + 0.001 * 0.15 = 0.00075 + 0.00015 = 0.0009
+        assert!((stats.total_cost - 0.4509).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_copilot_cli_events_jsonl_fallback() {
+        let mut file = NamedTempFile::new().unwrap();
+
+        let start_event = serde_json::json!({
+            "type": "session.start",
+            "data": {"sessionId": "00000000-0000-0000-0000-000000000001"},
+            "timestamp": "2026-11-01T10:00:00.000Z"
+        });
+        let user_event = serde_json::json!({
+            "type": "user.message",
+            "data": {"content": "synthetic prompt"},
+            "timestamp": "2026-11-01T10:00:01.000Z"
+        });
+        let usage_with_aiu = serde_json::json!({
+            "type": "session.usage_record",
+            "data": {
+                "usage": {
+                    "model": "gemini-4-neon",
+                    "inputTokens": 12000,
+                    "outputTokens": 400,
+                    "cacheReadTokens": 8000,
+                    "cacheWriteTokens": 0,
+                    "copilotUsage": {
+                        "totalNanoAiu": 1_920_000_000_i64
+                    }
+                }
+            },
+            "timestamp": "2026-11-01T10:00:05.000Z"
+        });
+        let usage_without_aiu = serde_json::json!({
+            "type": "session.usage_record",
+            "data": {
+                "usage": {
+                    "model": "claude-sonnet-5.5",
+                    "inputTokens": 5000,
+                    "outputTokens": 200,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 4000
+                }
+            },
+            "timestamp": "2026-11-01T10:01:00.000Z"
+        });
+
+        writeln!(file, "{}", start_event).unwrap();
+        writeln!(file, "{}", user_event).unwrap();
+        writeln!(file, "{}", usage_with_aiu).unwrap();
+        writeln!(file, "{}", usage_without_aiu).unwrap();
+        file.flush().unwrap();
+
+        let stats = parse_copilot_file(file.path());
+        assert_eq!(stats.threads_found, 1);
+
+        let neon = stats.model_stats.get("copilot/gemini-4-neon").unwrap();
+        assert_eq!(neon.in_tokens, 4000);
+        assert_eq!(neon.out_tokens, 400);
+        assert_eq!(neon.cache_read_tokens, 8000);
+
+        let sonnet = stats.model_stats.get("copilot/claude-sonnet-5.5").unwrap();
+        assert_eq!(sonnet.in_tokens, 1000);
+        assert_eq!(sonnet.out_tokens, 200);
+        assert_eq!(sonnet.cache_create_tokens, 4000);
+
+        // Event 1: 1_920_000_000 * 1e-11 = $0.0192
+        // Event 2 (claude-sonnet-5.5: in=$2, out=$10, cache_write=$2.5):
+        //   1000/1e6 * 2 + 200/1e6 * 10 + 4000/1e6 * 2.5 = 0.002 + 0.002 + 0.010 = $0.014
+        assert!((stats.total_cost - 0.0332).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_collect_copilot_cli_files_prefers_db_over_jsonl() {
+        let dir = tempdir().unwrap();
+        let sess_dir = dir.path().join("session-state").join("sess-001");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let events_path = sess_dir.join("events.jsonl");
+        std::fs::write(&events_path, "{}\n").unwrap();
+
+        // Without session-store.db, falls back to events.jsonl
+        let files_without_db = collect_copilot_cli_files(dir.path());
+        assert_eq!(files_without_db, vec![events_path]);
+
+        // Once session-store.db exists, prefers DB exclusively to avoid double-counting
+        let db_path = dir.path().join("session-store.db");
+        std::fs::write(&db_path, b"").unwrap();
+        let files_with_db = collect_copilot_cli_files(dir.path());
+        assert_eq!(files_with_db, vec![db_path]);
+    }
+
+    #[test]
+    fn test_copilot_merge_vscode_and_cli_stats() {
+        let mut vscode_file = NamedTempFile::new().unwrap();
+        let vscode_payload = r#"{"kind":0,"v":{"version":3,"sessionId":"vscode-sess-1","requests":[{"requestId":"req1","result":{"metadata":{"promptTokens":1000,"outputTokens":500}},"inputState":{"selectedModel":{"identifier":"copilot/gemini-4-neon","metadata":{"inputCost":300,"outputCost":1500}}}}]}}"#;
+        writeln!(vscode_file, "{}", vscode_payload).unwrap();
+        vscode_file.flush().unwrap();
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("session-store.db");
+        let conn = create_synthetic_cli_db(&db_path);
+        conn.execute(
+            "INSERT INTO assistant_usage_events
+                (session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_nano_aiu, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                "cli-sess-1",
+                "gemini-4-neon",
+                6000_i64,
+                200_i64,
+                4000_i64,
+                0_i64,
+                960_000_000_i64,
+                "2026-11-05T09:00:00Z"
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let vscode_stats = parse_copilot_file(vscode_file.path());
+        let cli_stats = parse_copilot_file(&db_path);
+        let merged = merge_copilot_stats(vscode_stats, cli_stats);
+
+        assert_eq!(merged.threads_found, 2);
+        let neon = merged.model_stats.get("copilot/gemini-4-neon").unwrap();
+        assert_eq!(neon.in_tokens, 3000); // 1000 (vscode) + 2000 (cli uncached)
+        assert_eq!(neon.out_tokens, 700); // 500 + 200
+        assert_eq!(neon.cache_read_tokens, 4000);
     }
 }
