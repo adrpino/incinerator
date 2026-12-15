@@ -1,5 +1,6 @@
 use crossterm::event::{self, Event, KeyCode};
-use notify::{RecursiveMode, Watcher};
+use notify::event::ModifyKind;
+use notify::{EventKind, RecursiveMode, Watcher};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -28,7 +29,9 @@ use crate::colors::{
     TUI_FLAME_YELLOW_2, TUI_ORANGE_601, TUI_RED, TUI_WHITE, TUI_YELLOW, ThemeType,
 };
 use crate::config::{get_cli_claude_dirs, get_config, get_config_path, update_claude_dirs};
-use crate::copilot::{CopilotStats, get_copilot_files, parse_copilot_file};
+use crate::copilot::{
+    CopilotStats, get_copilot_cli_storage_path, get_copilot_files, parse_copilot_file,
+};
 use crate::eco::format_eco_metrics;
 use crate::format::{format_currency, format_int_with_commas, format_tokens};
 use crate::gemini::{
@@ -415,17 +418,10 @@ impl App {
 
         // 2. File Watcher
         let tx_file = tx.clone();
+        let copilot_cli_dir = get_copilot_cli_storage_path();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
-                let is_relevant = ev.paths.iter().any(|p| {
-                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                        matches!(ext, "json" | "jsonl" | "db" | "db-wal" | "txt")
-                    } else {
-                        p.file_name()
-                            .is_some_and(|n| n == "conversations" || n == "chatSessions")
-                    }
-                });
-                if is_relevant {
+                if is_relevant_watcher_event(&ev, copilot_cli_dir.as_deref()) {
                     let _ = tx_file.send(AppEvent::FileChanged);
                 }
             }
@@ -1820,6 +1816,36 @@ impl App {
     }
 }
 
+fn is_relevant_watcher_event(ev: &notify::Event, copilot_cli_dir: Option<&Path>) -> bool {
+    if matches!(
+        ev.kind,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
+    ) {
+        return false;
+    }
+
+    ev.paths.iter().any(|p| {
+        if let Some(cli_dir) = copilot_cli_dir {
+            if p.starts_with(cli_dir) {
+                if cli_dir.join("session-store.db").is_file() {
+                    return p
+                        .file_name()
+                        .is_some_and(|n| n == "session-store.db" || n == "session-store.db-wal");
+                }
+                return p.starts_with(cli_dir.join("session-state"))
+                    && p.file_name().is_some_and(|n| n == "events.jsonl");
+            }
+        }
+
+        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            matches!(ext, "json" | "jsonl" | "db" | "db-wal" | "txt")
+        } else {
+            p.file_name()
+                .is_some_and(|n| n == "conversations" || n == "chatSessions")
+        }
+    })
+}
+
 fn sync_watcher_paths<W: Watcher>(watcher: &mut W, watched: &mut HashSet<PathBuf>) {
     let desired: HashSet<PathBuf> = Provider::all()
         .iter()
@@ -1833,9 +1859,19 @@ fn sync_watcher_paths<W: Watcher>(watcher: &mut W, watched: &mut HashSet<PathBuf
         watched.remove(&path);
     }
 
+    let copilot_cli_dir = get_copilot_cli_storage_path();
     for path in desired {
-        if !watched.contains(&path) && watcher.watch(&path, RecursiveMode::Recursive).is_ok() {
-            watched.insert(path);
+        if !watched.contains(&path) {
+            let mode = if copilot_cli_dir.as_deref() == Some(path.as_path())
+                && path.join("session-store.db").is_file()
+            {
+                RecursiveMode::NonRecursive
+            } else {
+                RecursiveMode::Recursive
+            };
+            if watcher.watch(&path, mode).is_ok() {
+                watched.insert(path);
+            }
         }
     }
 }
@@ -2612,5 +2648,77 @@ mod tests {
         assert!(app.claude_dirs.is_empty());
         assert_eq!(app.selected_settings_item(), SettingsItem::AddClaudeDir);
         assert!(!app.remove_selected_claude_dir_in_memory());
+    }
+
+    #[test]
+    fn test_watcher_filters_copilot_cli_noise_and_access_events() {
+        use notify::event::{AccessKind, DataChange, MetadataKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join(".copilot");
+        fs::create_dir_all(cli_dir.join("session-state/abc")).unwrap();
+        let db_path = cli_dir.join("session-store.db");
+        fs::write(&db_path, "").unwrap();
+
+        let modify_ev = |path: PathBuf| notify::Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![path],
+            attrs: Default::default(),
+        };
+
+        // When session-store.db exists: ignore noisy JSON state & events.jsonl, allow db & wal
+        assert!(!is_relevant_watcher_event(
+            &modify_ev(cli_dir.join("open-sessions-state.json")),
+            Some(&cli_dir)
+        ));
+        assert!(!is_relevant_watcher_event(
+            &modify_ev(cli_dir.join("command-history-state.json")),
+            Some(&cli_dir)
+        ));
+        assert!(!is_relevant_watcher_event(
+            &modify_ev(cli_dir.join("session-state/abc/events.jsonl")),
+            Some(&cli_dir)
+        ));
+        assert!(is_relevant_watcher_event(
+            &modify_ev(db_path.clone()),
+            Some(&cli_dir)
+        ));
+        assert!(is_relevant_watcher_event(
+            &modify_ev(cli_dir.join("session-store.db-wal")),
+            Some(&cli_dir)
+        ));
+
+        // Ignore Access and Metadata-only events everywhere
+        let access_ev = notify::Event {
+            kind: EventKind::Access(AccessKind::Read),
+            paths: vec![db_path.clone()],
+            attrs: Default::default(),
+        };
+        assert!(!is_relevant_watcher_event(&access_ev, Some(&cli_dir)));
+
+        let meta_ev = notify::Event {
+            kind: EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            paths: vec![db_path.clone()],
+            attrs: Default::default(),
+        };
+        assert!(!is_relevant_watcher_event(&meta_ev, Some(&cli_dir)));
+
+        // Without session-store.db: allow session-state/*/events.jsonl, still ignore state json
+        fs::remove_file(&db_path).unwrap();
+        assert!(is_relevant_watcher_event(
+            &modify_ev(cli_dir.join("session-state/abc/events.jsonl")),
+            Some(&cli_dir)
+        ));
+        assert!(!is_relevant_watcher_event(
+            &modify_ev(cli_dir.join("open-sessions-state.json")),
+            Some(&cli_dir)
+        ));
+
+        // Non-Copilot provider paths still match normal extensions
+        let claude_jsonl = dir.path().join(".claude/projects/p1/session.jsonl");
+        assert!(is_relevant_watcher_event(
+            &modify_ev(claude_jsonl),
+            Some(&cli_dir)
+        ));
     }
 }
