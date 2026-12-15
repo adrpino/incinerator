@@ -5,6 +5,7 @@ mod claude;
 mod cline;
 mod codex;
 mod colors;
+mod config;
 mod copilot;
 mod eco;
 mod format;
@@ -18,6 +19,7 @@ mod viz;
 mod zed;
 
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "incinerator", version)]
@@ -36,6 +38,10 @@ struct Cli {
     /// Launch interactive TUI
     #[arg(long, short)]
     tui: bool,
+
+    /// Additional Claude Code config directory (repeatable; overrides default ~/.claude)
+    #[arg(long = "claude-dir", value_name = "PATH", global = true)]
+    claude_dirs: Vec<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -52,7 +58,7 @@ enum Commands {
         #[arg(long)]
         daily: Option<usize>,
     },
-    /// Analyze Claude Code session logs (~/.claude/projects)
+    /// Analyze Claude Code session logs (~/.claude/projects, CLAUDE_CONFIG_DIR, config.toml, --claude-dir)
     Claude {
         /// Number of days to show in the daily costs chart
         #[arg(long)]
@@ -100,6 +106,7 @@ enum Commands {
 
 fn main() {
     let cli = Cli::parse();
+    config::set_cli_claude_dirs(cli.claude_dirs);
     let default_daily = cli.daily.unwrap_or(14);
 
     if cli.tui {
@@ -188,5 +195,25 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::DisplayVersion);
             assert!(err.to_string().contains(env!("CARGO_PKG_VERSION")));
         }
+    }
+
+    #[test]
+    fn test_cli_claude_dir_repeatable_global() {
+        let parsed = Cli::try_parse_from([
+            "incinerator",
+            "claude",
+            "--claude-dir",
+            "/tmp/claude-work",
+            "--claude-dir",
+            "/tmp/claude-personal",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.claude_dirs,
+            vec![
+                PathBuf::from("/tmp/claude-work"),
+                PathBuf::from("/tmp/claude-personal"),
+            ]
+        );
     }
 }

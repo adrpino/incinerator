@@ -1,15 +1,18 @@
 use chrono::DateTime;
 use rayon::prelude::*;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use walkdir::WalkDir;
 
 use crate::colors::*;
+use crate::config::{expand_dir_entry, get_cli_claude_dirs, get_config};
 use crate::format::{format_float_with_commas, format_int_with_commas};
+use crate::languages::LanguageAnalyzer;
 use crate::pricing::get_pricing;
 use crate::viz::{TokenStats, print_cost_bar, print_token_bar};
 
@@ -46,7 +49,7 @@ pub struct ClaudeStats {
     pub monthly_model_usage: BTreeMap<String, HashMap<String, TokenStats>>,
     pub total_messages: usize,
     pub sessions_found: usize,
-    pub languages: crate::languages::LanguageAnalyzer,
+    pub languages: LanguageAnalyzer,
 }
 
 fn merge_claude_stats(mut a: ClaudeStats, b: ClaudeStats) -> ClaudeStats {
@@ -78,19 +81,103 @@ fn merge_claude_stats(mut a: ClaudeStats, b: ClaudeStats) -> ClaudeStats {
     a
 }
 
-pub fn get_claude_storage_path() -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    Some(home.join(".claude/projects"))
+fn to_projects_dir(dir: PathBuf) -> PathBuf {
+    if dir.file_name() == Some(OsStr::new("projects")) {
+        dir
+    } else {
+        dir.join("projects")
+    }
+}
+
+pub fn resolve_claude_storage_paths(
+    cli_dirs: &[PathBuf],
+    env_val: Option<&str>,
+    config_dirs: &[String],
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut raw_entries: Vec<String> = Vec::new();
+
+    for p in cli_dirs {
+        let s = p.to_string_lossy().trim().to_string();
+        if !s.is_empty() {
+            raw_entries.push(s);
+        }
+    }
+
+    if let Some(env_str) = env_val {
+        for part in env_str.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw_entries.push(trimmed.to_string());
+            }
+        }
+    }
+
+    for entry in config_dirs {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() {
+            raw_entries.push(trimmed.to_string());
+        }
+    }
+
+    if raw_entries.is_empty() {
+        if let Some(h) = home {
+            let default_dir = h.join(".claude/projects");
+            if default_dir.is_dir() {
+                return vec![default_dir];
+            }
+        }
+        return Vec::new();
+    }
+
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::new();
+
+    for raw in raw_entries {
+        for expanded in expand_dir_entry(&raw, home) {
+            let projects_dir = to_projects_dir(expanded);
+            if !projects_dir.is_dir() {
+                continue;
+            }
+            let dedup_key =
+                fs::canonicalize(&projects_dir).unwrap_or_else(|_| projects_dir.clone());
+            if seen.insert(dedup_key) {
+                resolved.push(projects_dir);
+            }
+        }
+    }
+
+    resolved
+}
+
+pub fn get_claude_storage_paths() -> Vec<PathBuf> {
+    let cli_dirs = get_cli_claude_dirs();
+    let env_val = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let cfg = get_config();
+    let home = dirs::home_dir();
+
+    resolve_claude_storage_paths(
+        &cli_dirs,
+        env_val.as_deref(),
+        &cfg.claude.dirs,
+        home.as_deref(),
+    )
+}
+
+/// Returns true if a configured Claude directory entry (possibly with tilde or glob)
+/// resolves to at least one existing `projects/` directory.
+pub fn claude_dir_entry_exists(entry: &str) -> bool {
+    let home = dirs::home_dir();
+    expand_dir_entry(entry, home.as_deref())
+        .into_iter()
+        .any(|p| to_projects_dir(p).is_dir())
 }
 
 /// Inspect the `content` array of an assistant message and record any file
 /// edits performed by Claude Code's built-in tools (`Write`, `Edit`,
 /// `MultiEdit`, `NotebookEdit`). The byte count attributed to each edit is the
 /// length of the freshly written text, never the file as a whole.
-fn extract_file_edits(
-    content: &serde_json::Value,
-    languages: &mut crate::languages::LanguageAnalyzer,
-) {
+fn extract_file_edits(content: &serde_json::Value, languages: &mut LanguageAnalyzer) {
     let Some(arr) = content.as_array() else {
         return;
     };
@@ -282,20 +369,29 @@ pub fn parse_claude_file_incremental(
     (file_len, local)
 }
 
-pub fn get_claude_files() -> Vec<PathBuf> {
-    let target_path = match get_claude_storage_path() {
-        Some(p) => p,
-        None => return Vec::new(),
-    };
-    if !target_path.is_dir() {
-        return Vec::new();
+fn collect_claude_files_from_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for target_path in dirs {
+        if !target_path.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(target_path).into_iter().filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                let dedup_key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if seen.insert(dedup_key) {
+                    files.push(path.to_path_buf());
+                }
+            }
+        }
     }
-    WalkDir::new(&target_path)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
-        .map(|e| e.path().to_path_buf())
-        .collect()
+    files
+}
+
+pub fn get_claude_files() -> Vec<PathBuf> {
+    let dirs = get_claude_storage_paths();
+    collect_claude_files_from_dirs(&dirs)
 }
 
 pub fn run_claude_report() -> Option<(ClaudeStats, f64)> {
@@ -870,5 +966,68 @@ mod tests {
         assert_eq!(stats3.total_messages, 1);
         assert_eq!(stats3.daily_stats.get("2026-05-19").unwrap().in_tokens, 200);
         assert_eq!(len3, std::fs::metadata(&path).unwrap().len());
+    }
+
+    #[test]
+    fn resolve_claude_storage_paths_fallback_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let default_projects = home.join(".claude/projects");
+        fs::create_dir_all(&default_projects).unwrap();
+
+        let paths = resolve_claude_storage_paths(&[], None, &[], Some(home));
+        assert_eq!(paths, vec![default_projects]);
+    }
+
+    #[test]
+    fn resolve_claude_storage_paths_merges_dedups_and_skips_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let work = home.join(".claude-work");
+        let personal = home.join(".claude-personal");
+        let extra = home.join("custom-claude");
+        fs::create_dir_all(work.join("projects")).unwrap();
+        fs::create_dir_all(personal.join("projects")).unwrap();
+        fs::create_dir_all(extra.join("projects")).unwrap();
+
+        // CLI includes extra and a missing dir; env includes comma-separated work + personal + duplicate extra/projects;
+        // config includes a glob matching ~/.claude-* (which duplicates work & personal).
+        let cli_dirs = vec![extra.clone(), home.join("does-not-exist")];
+        let env_str = format!(
+            " {} , {}, {} , ",
+            work.display(),
+            personal.display(),
+            extra.join("projects").display()
+        );
+        let config_dirs = vec!["~/.claude-*".to_string(), "~/.missing-dir".to_string()];
+
+        let paths =
+            resolve_claude_storage_paths(&cli_dirs, Some(&env_str), &config_dirs, Some(home));
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths[0], extra.join("projects"));
+        assert_eq!(paths[1], work.join("projects"));
+        assert_eq!(paths[2], personal.join("projects"));
+    }
+
+    #[test]
+    fn collect_claude_files_from_multiple_dirs_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("prof1/projects/projA");
+        let p2 = dir.path().join("prof2/projects/projB");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+
+        let f1 = p1.join("s1.jsonl");
+        let f2 = p2.join("s2.jsonl");
+        fs::write(&f1, "{}\n").unwrap();
+        fs::write(&f2, "{}\n").unwrap();
+
+        // Pass p1 twice to ensure canonical deduplication prevents double-counting
+        let files = collect_claude_files_from_dirs(&[
+            dir.path().join("prof1/projects"),
+            dir.path().join("prof2/projects"),
+            dir.path().join("prof1/projects"),
+        ]);
+        assert_eq!(files.len(), 2);
     }
 }
