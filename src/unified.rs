@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use crate::antigravity::{AntigravityStats, get_antigravity_storage_path, run_antigravity_report};
-use crate::claude::{ClaudeStats, get_claude_storage_path, run_claude_report};
+use crate::claude::{ClaudeStats, get_claude_storage_paths, run_claude_report};
 use crate::cline::{ClineStats, get_cline_storage_path, run_cline_report};
 use crate::codex::{CodexStats, get_codex_storage_path, run_codex_report};
 use crate::colors::*;
@@ -60,7 +60,7 @@ impl Provider {
     pub fn storage_paths(&self) -> Vec<PathBuf> {
         match self {
             Provider::Cline => get_cline_storage_path().into_iter().collect(),
-            Provider::ClaudeCode => get_claude_storage_path().into_iter().collect(),
+            Provider::ClaudeCode => get_claude_storage_paths(),
             Provider::GeminiCLI => get_gemini_storage_path().into_iter().collect(),
             Provider::Zed => get_zed_db_path().into_iter().collect(),
             Provider::Copilot => [get_copilot_storage_path(), get_copilot_cli_storage_path()]
