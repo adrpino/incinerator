@@ -128,6 +128,14 @@ impl Default for AppSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsItem {
+    HeatEffects,
+    Theme,
+    ClaudeDir(usize),
+    AddClaudeDir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DailyFilter {
     All,
     Cline,
@@ -219,9 +227,9 @@ struct App {
     selected_model_idx: usize,
     is_scanning: bool,
     scan_pending: bool,
-    // Settings tab: Claude custom config directories
+    // Settings tab: cursor & Claude custom config directories
+    settings_cursor: usize,
     claude_dirs: Vec<String>,
-    selected_dir_idx: usize,
     editing_dir: Option<String>,
     settings_status: Option<String>,
 }
@@ -241,10 +249,60 @@ impl App {
             selected_model_idx: 0,
             is_scanning: false,
             scan_pending: false,
+            settings_cursor: 0,
             claude_dirs,
-            selected_dir_idx: 0,
             editing_dir: None,
             settings_status: None,
+        }
+    }
+
+    fn settings_item_count(&self) -> usize {
+        // HeatEffects, Theme, each configured Claude dir, and "+ Add directory"
+        3 + self.claude_dirs.len()
+    }
+
+    fn selected_settings_item(&self) -> SettingsItem {
+        let idx = self.settings_cursor.min(self.settings_item_count() - 1);
+        match idx {
+            0 => SettingsItem::HeatEffects,
+            1 => SettingsItem::Theme,
+            n if n - 2 < self.claude_dirs.len() => SettingsItem::ClaudeDir(n - 2),
+            _ => SettingsItem::AddClaudeDir,
+        }
+    }
+
+    fn settings_move_up(&mut self) -> bool {
+        if self.settings_cursor > 0 {
+            self.settings_cursor -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn settings_move_down(&mut self) -> bool {
+        let max_idx = self.settings_item_count() - 1;
+        if self.settings_cursor < max_idx {
+            self.settings_cursor += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn activate_selected_settings_item(&mut self) {
+        match self.selected_settings_item() {
+            SettingsItem::HeatEffects => {
+                self.settings.heat_effects = !self.settings.heat_effects;
+            }
+            SettingsItem::Theme => {
+                self.settings.theme = self.settings.theme.next();
+            }
+            SettingsItem::AddClaudeDir => {
+                self.editing_dir = Some(String::new());
+                self.settings_status = None;
+            }
+            SettingsItem::ClaudeDir(_) => {}
         }
     }
 
@@ -254,18 +312,21 @@ impl App {
             return false;
         }
         self.claude_dirs.push(trimmed.to_string());
-        self.selected_dir_idx = self.claude_dirs.len() - 1;
+        self.settings_cursor = 2 + self.claude_dirs.len() - 1;
         true
     }
 
     fn remove_selected_claude_dir_in_memory(&mut self) -> bool {
-        if self.claude_dirs.is_empty() {
+        let SettingsItem::ClaudeDir(idx) = self.selected_settings_item() else {
+            return false;
+        };
+        if idx >= self.claude_dirs.len() {
             return false;
         }
-        let idx = self.selected_dir_idx.min(self.claude_dirs.len() - 1);
         self.claude_dirs.remove(idx);
-        if self.selected_dir_idx >= self.claude_dirs.len() && self.selected_dir_idx > 0 {
-            self.selected_dir_idx -= 1;
+        let max_idx = self.settings_item_count() - 1;
+        if self.settings_cursor > max_idx {
+            self.settings_cursor = max_idx;
         }
         true
     }
@@ -452,9 +513,10 @@ impl App {
                                             self.tab = self.tab.prev();
                                             needs_draw = true;
                                         }
-                                        KeyCode::Char(' ') if self.tab == Tab::Settings => {
-                                            self.settings.heat_effects =
-                                                !self.settings.heat_effects;
+                                        KeyCode::Char(' ') | KeyCode::Enter
+                                            if self.tab == Tab::Settings =>
+                                        {
+                                            self.activate_selected_settings_item();
                                             needs_draw = true;
                                         }
                                         KeyCode::Char('t') if self.tab == Tab::Settings => {
@@ -462,6 +524,7 @@ impl App {
                                             needs_draw = true;
                                         }
                                         KeyCode::Char('a') if self.tab == Tab::Settings => {
+                                            self.settings_cursor = self.settings_item_count() - 1;
                                             self.editing_dir = Some(String::new());
                                             self.settings_status = None;
                                             needs_draw = true;
@@ -481,18 +544,17 @@ impl App {
                                             }
                                             needs_draw = true;
                                         }
-                                        KeyCode::Up if self.tab == Tab::Settings => {
-                                            if self.selected_dir_idx > 0 {
-                                                self.selected_dir_idx -= 1;
+                                        KeyCode::Up | KeyCode::Char('k')
+                                            if self.tab == Tab::Settings =>
+                                        {
+                                            if self.settings_move_up() {
                                                 needs_draw = true;
                                             }
                                         }
-                                        KeyCode::Down if self.tab == Tab::Settings => {
-                                            if !self.claude_dirs.is_empty()
-                                                && self.selected_dir_idx + 1
-                                                    < self.claude_dirs.len()
-                                            {
-                                                self.selected_dir_idx += 1;
+                                        KeyCode::Down | KeyCode::Char('j')
+                                            if self.tab == Tab::Settings =>
+                                        {
+                                            if self.settings_move_down() {
                                                 needs_draw = true;
                                             }
                                         }
@@ -1562,14 +1624,47 @@ impl App {
 
     fn draw_settings(&self, f: &mut Frame, area: Rect) {
         let palette = self.settings.theme.palette();
+        let selected_item = self.selected_settings_item();
+        let marker_for = |is_selected: bool| -> Span<'static> {
+            if is_selected {
+                Span::styled(
+                    "▸ ",
+                    Style::default()
+                        .fg(palette.cost)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("  ")
+            }
+        };
+
         let check = if self.settings.heat_effects {
             "[X]"
         } else {
             "[ ]"
         };
+        let heat_selected = selected_item == SettingsItem::HeatEffects;
+        let heat_label_style = if heat_selected {
+            Style::default()
+                .fg(palette.cache_read)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette.cache_read)
+        };
 
+        let theme_selected = selected_item == SettingsItem::Theme;
         let themes = [ThemeType::Classic, ThemeType::Vivid];
-        let mut theme_chips = vec![Span::raw("  Theme: ")];
+        let mut theme_chips = vec![
+            marker_for(theme_selected),
+            Span::styled(
+                "Theme: ",
+                if theme_selected {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ];
 
         for t in themes {
             let active = t == self.settings.theme;
@@ -1591,11 +1686,9 @@ impl App {
         let mut text = vec![
             Line::from(""),
             Line::from(vec![
-                Span::raw(format!("  {} ", check)),
-                Span::styled(
-                    "Enable Heat Decay Effects",
-                    Style::default().fg(palette.cache_read),
-                ),
+                marker_for(heat_selected),
+                Span::raw(format!("{} ", check)),
+                Span::styled("Enable Heat Decay Effects", heat_label_style),
             ]),
             Line::from(vec![
                 Span::styled("      Description: ", Style::default().dim()),
@@ -1633,8 +1726,7 @@ impl App {
             )]));
         } else {
             for (idx, entry) in self.claude_dirs.iter().enumerate() {
-                let selected = idx == self.selected_dir_idx;
-                let marker = if selected { "  > " } else { "    " };
+                let selected = selected_item == SettingsItem::ClaudeDir(idx);
                 let exists = claude_dir_entry_exists(entry);
                 let badge = if exists { "✓" } else { "✗ not found" };
                 let badge_color = if exists { palette.output } else { palette.cost };
@@ -1644,7 +1736,8 @@ impl App {
                     Style::default()
                 };
                 text.push(Line::from(vec![
-                    Span::styled(marker, Style::default().fg(palette.cost)),
+                    Span::raw("    "),
+                    marker_for(selected),
                     Span::styled(entry.as_str(), entry_style),
                     Span::raw("  "),
                     Span::styled(badge, Style::default().fg(badge_color)),
@@ -1654,14 +1747,30 @@ impl App {
 
         if let Some(ref buf) = self.editing_dir {
             text.push(Line::from(vec![
+                Span::raw("    "),
+                marker_for(true),
                 Span::styled(
-                    "  Add dir: ",
+                    "Add dir: ",
                     Style::default()
                         .fg(palette.cache_read)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!("{}█", buf)),
                 Span::styled("  (Enter to save, Esc to cancel)", Style::default().dim()),
+            ]));
+        } else {
+            let add_selected = selected_item == SettingsItem::AddClaudeDir;
+            let add_style = if add_selected {
+                Style::default()
+                    .fg(palette.cache_read)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.cache_read)
+            };
+            text.push(Line::from(vec![
+                Span::raw("    "),
+                marker_for(add_selected),
+                Span::styled("[+ Add directory]", add_style),
             ]));
         }
 
@@ -1697,7 +1806,9 @@ impl App {
         text.push(Line::from(""));
         text.push(Line::from(vec![
             Span::styled("  Controls: ", Style::default().dim()),
-            Span::raw("[Space] heat | [t] theme | [a] add Claude dir | [d] remove | [↑/↓] select"),
+            Span::raw(
+                "[↑/↓ or j/k] navigate | [Enter/Space] toggle/add | [a] add dir | [d] remove",
+            ),
         ]));
 
         let p = Paragraph::new(text).block(
@@ -2438,19 +2549,43 @@ mod tests {
     }
 
     #[test]
-    fn test_settings_claude_dirs_add_and_remove() {
+    fn test_settings_navigation_and_claude_dirs_add_remove() {
         let mut app = App::new();
         app.claude_dirs.clear();
-        app.selected_dir_idx = 0;
+        app.settings_cursor = 0;
+
+        // With no dirs configured, cursor moves across HeatEffects -> Theme -> AddClaudeDir
+        assert_eq!(app.selected_settings_item(), SettingsItem::HeatEffects);
+        assert!(!app.settings_move_up());
+
+        let initial_heat = app.settings.heat_effects;
+        app.activate_selected_settings_item();
+        assert_eq!(app.settings.heat_effects, !initial_heat);
+
+        assert!(app.settings_move_down());
+        assert_eq!(app.selected_settings_item(), SettingsItem::Theme);
+        let initial_theme = app.settings.theme;
+        app.activate_selected_settings_item();
+        assert_ne!(app.settings.theme, initial_theme);
+
+        assert!(app.settings_move_down());
+        assert_eq!(app.selected_settings_item(), SettingsItem::AddClaudeDir);
+        assert!(!app.settings_move_down());
+        app.activate_selected_settings_item();
+        assert_eq!(app.editing_dir, Some(String::new()));
+        app.editing_dir = None;
+
+        // Removing when not focused on a dir is a no-op
+        assert!(!app.remove_selected_claude_dir_in_memory());
 
         // Empty / whitespace input ignored
         assert!(!app.add_claude_dir_in_memory("   "));
         assert!(app.claude_dirs.is_empty());
 
-        // Add two entries
+        // Add two entries -> cursor selects each newly added dir
         assert!(app.add_claude_dir_in_memory(" ~/.claude-work "));
         assert_eq!(app.claude_dirs, vec!["~/.claude-work"]);
-        assert_eq!(app.selected_dir_idx, 0);
+        assert_eq!(app.selected_settings_item(), SettingsItem::ClaudeDir(0));
 
         // Duplicate rejected
         assert!(!app.add_claude_dir_in_memory("~/.claude-work"));
@@ -2458,16 +2593,24 @@ mod tests {
 
         assert!(app.add_claude_dir_in_memory("~/.claude-personal"));
         assert_eq!(app.claude_dirs.len(), 2);
-        assert_eq!(app.selected_dir_idx, 1);
+        assert_eq!(app.selected_settings_item(), SettingsItem::ClaudeDir(1));
 
-        // Remove selected (index 1) -> clamps selected_dir_idx to 0
+        // Moving down from last dir reaches AddClaudeDir, moving back up reaches ClaudeDir(1)
+        assert!(app.settings_move_down());
+        assert_eq!(app.selected_settings_item(), SettingsItem::AddClaudeDir);
+        assert!(app.settings_move_up());
+        assert_eq!(app.selected_settings_item(), SettingsItem::ClaudeDir(1));
+
+        // Remove selected (ClaudeDir(1)) -> cursor lands on AddClaudeDir; move up to ClaudeDir(0)
         assert!(app.remove_selected_claude_dir_in_memory());
         assert_eq!(app.claude_dirs, vec!["~/.claude-work"]);
-        assert_eq!(app.selected_dir_idx, 0);
+        assert_eq!(app.selected_settings_item(), SettingsItem::AddClaudeDir);
 
-        // Remove last remaining entry
+        assert!(app.settings_move_up());
+        assert_eq!(app.selected_settings_item(), SettingsItem::ClaudeDir(0));
         assert!(app.remove_selected_claude_dir_in_memory());
         assert!(app.claude_dirs.is_empty());
+        assert_eq!(app.selected_settings_item(), SettingsItem::AddClaudeDir);
         assert!(!app.remove_selected_claude_dir_in_memory());
     }
 }
