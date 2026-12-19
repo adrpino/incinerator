@@ -1452,6 +1452,7 @@ impl App {
                 || name.contains("carbon")
                 || name.contains("hydrogen")
                 || name.contains("neon")
+                || name.contains("helium")
             {
                 match self.daily_filter {
                     DailyFilter::Opencode => "Opencode (Google)",
