@@ -33,9 +33,12 @@ pub struct OpencodeStats {
 pub struct OpencodeCacheState {
     pub checkpoint_msg_rowid: i64,
     pub checkpoint_part_rowid: i64,
+    pub checkpoint_v2_msg_rowid: i64,
+    pub checkpoint_v2_part_rowid: i64,
     pub checkpoint_sessions: HashSet<String>,
     pub checkpoint_stats: OpencodeStats,
     pub pending_msg_rowids: BTreeSet<i64>,
+    pub pending_v2_msg_rowids: BTreeSet<i64>,
 }
 
 #[allow(dead_code)]
@@ -115,6 +118,8 @@ struct OpencodeMessageData {
     role: Option<String>,
     #[serde(rename = "modelID", default)]
     model_id: Option<OpencodeModelField>,
+    #[serde(default)]
+    model: Option<OpencodeModelField>,
     #[serde(default)]
     cost: Option<f64>,
     #[serde(default)]
@@ -197,19 +202,39 @@ pub fn count_opencode_sessions(db_path: &Path) -> usize {
 }
 
 pub fn count_opencode_sessions_conn(conn: &Connection) -> usize {
+    let mut total = 0usize;
+
     if let Ok(count) = conn.query_row("SELECT COUNT(*) FROM session", [], |r| r.get::<_, i64>(0)) {
         if count > 0 {
-            return count as usize;
+            total += count as usize;
+        }
+    } else if let Ok(count) =
+        conn.query_row("SELECT COUNT(DISTINCT session_id) FROM message", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    {
+        if count > 0 {
+            total += count as usize;
         }
     }
-    if let Ok(count) = conn.query_row("SELECT COUNT(DISTINCT session_id) FROM message", [], |r| {
+
+    if let Ok(count) = conn.query_row("SELECT COUNT(*) FROM session_v2", [], |r| {
         r.get::<_, i64>(0)
     }) {
         if count > 0 {
-            return count as usize;
+            total += count as usize;
+        }
+    } else if let Ok(count) = conn.query_row(
+        "SELECT COUNT(DISTINCT session_id) FROM session_message",
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
+        if count > 0 {
+            total += count as usize;
         }
     }
-    1
+
+    total.max(1)
 }
 
 pub fn parse_opencode_db_incremental_with_progress(
@@ -406,6 +431,7 @@ fn record_assistant_message(
 
     let model_name = msg
         .model_id
+        .or(msg.model)
         .map(OpencodeModelField::into_model_name)
         .unwrap_or_else(|| "unknown".to_string());
 
@@ -636,6 +662,302 @@ fn scan_part_range(
     }
 }
 
+fn resolve_pending_v2_messages(
+    conn: &Connection,
+    cache_state: &mut OpencodeCacheState,
+    in_flight: &mut Vec<InFlightMessage>,
+    latest_time_ms: i64,
+) {
+    if cache_state.pending_v2_msg_rowids.is_empty() {
+        return;
+    }
+
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT session_id, data, time_created \
+         FROM session_message \
+         WHERE rowid = ?1 AND type = 'assistant' AND LENGTH(data) < 65536",
+    ) else {
+        return;
+    };
+
+    let rowids: Vec<i64> = cache_state.pending_v2_msg_rowids.iter().copied().collect();
+    for rowid in rowids {
+        let row_res = stmt.query_row([rowid], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        });
+
+        let Ok((session_id, data_str, time_created)) = row_res else {
+            cache_state.pending_v2_msg_rowids.remove(&rowid);
+            continue;
+        };
+
+        let Ok(msg) = serde_json::from_str::<OpencodeMessageData>(&data_str) else {
+            cache_state.pending_v2_msg_rowids.remove(&rowid);
+            continue;
+        };
+
+        if is_message_in_flight(&msg, time_created, latest_time_ms) {
+            in_flight.push(InFlightMessage {
+                rowid,
+                msg,
+                session_id,
+                time_created,
+            });
+        } else {
+            cache_state.pending_v2_msg_rowids.remove(&rowid);
+            record_assistant_message(
+                msg,
+                session_id,
+                time_created,
+                &mut cache_state.checkpoint_stats,
+                &mut cache_state.checkpoint_sessions,
+            );
+        }
+    }
+}
+
+fn scan_v2_message_range(
+    conn: &Connection,
+    (start_rowid, end_rowid): (i64, i64),
+    stats: &mut OpencodeStats,
+    unique_sessions: &mut HashSet<String>,
+    tracker: &mut OpencodeProgressTracker<'_>,
+    msg_progress_offset: i64,
+    mut pending_ctx: Option<PendingCheckpointCtx<'_>>,
+) -> bool {
+    if end_rowid <= start_rowid {
+        return true;
+    }
+
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT rowid, session_id, data, time_created \
+         FROM session_message \
+         WHERE rowid > ?1 AND rowid <= ?2 \
+           AND type = 'assistant' \
+           AND LENGTH(data) < 65536",
+    ) else {
+        return false;
+    };
+
+    let Ok(rows) = stmt.query_map([start_rowid, end_rowid], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    }) else {
+        return false;
+    };
+
+    for row in rows.flatten() {
+        let (rowid, session_id, data_str, time_created) = row;
+        tracker.on_message_rowid(msg_progress_offset + rowid);
+        let Ok(msg) = serde_json::from_str::<OpencodeMessageData>(&data_str) else {
+            continue;
+        };
+
+        if let Some(ref mut ctx) = pending_ctx {
+            if is_message_in_flight(&msg, time_created, ctx.latest_time_ms) {
+                ctx.pending_rowids.insert(rowid);
+                ctx.in_flight.push(InFlightMessage {
+                    rowid,
+                    msg,
+                    session_id,
+                    time_created,
+                });
+                continue;
+            }
+        }
+
+        record_assistant_message(msg, session_id, time_created, stats, unique_sessions);
+    }
+
+    true
+}
+
+fn scan_v2_part_range(
+    conn: &Connection,
+    start_rowid: i64,
+    end_rowid: i64,
+    languages: &mut LanguageAnalyzer,
+    tracker: &mut OpencodeProgressTracker<'_>,
+    part_progress_offset: i64,
+) {
+    if end_rowid <= start_rowid {
+        return;
+    }
+
+    let Ok(mut part_stmt) = conn.prepare(
+        "SELECT \
+         rowid, \
+         COALESCE( \
+           json_extract(data, '$.path'), \
+           json_extract(data, '$.file_path'), \
+           json_extract(data, '$.filePath'), \
+           json_extract(data, '$.state.input.filePath'), \
+           json_extract(data, '$.state.input.file_path'), \
+           json_extract(data, '$.state.input.path') \
+         ), \
+         COALESCE( \
+           json_extract(data, '$.bytes'), \
+           json_extract(data, '$.size'), \
+           LENGTH(json_extract(data, '$.content')), \
+           LENGTH(json_extract(data, '$.patch')), \
+           LENGTH(json_extract(data, '$.state.input.content')), \
+           LENGTH(json_extract(data, '$.state.input.newString')), \
+           LENGTH(json_extract(data, '$.state.input.new_string')), \
+           0 \
+         ) \
+         FROM session_part \
+         WHERE rowid > ?1 AND rowid <= ?2 \
+           AND ( \
+             (type = 'tool' AND ( \
+               json_extract(data, '$.name') IN ('edit', 'write', 'patch', 'multiedit') \
+               OR json_extract(data, '$.tool') IN ('edit', 'write', 'patch', 'multiedit') \
+             )) \
+             OR type IN ('patch', 'file') \
+           )",
+    ) else {
+        return;
+    };
+
+    if let Ok(part_rows) = part_stmt.query_map([start_rowid, end_rowid], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        for row in part_rows.flatten() {
+            let (rowid, path_opt, bytes) = row;
+            tracker.on_part_rowid(part_progress_offset + rowid);
+            if let Some(p) = path_opt {
+                languages.record_file_edit(&p, bytes.max(0) as usize);
+            }
+        }
+    }
+}
+
+fn evict_excess_pending(
+    pending_rowids: &mut BTreeSet<i64>,
+    in_flight: &mut Vec<InFlightMessage>,
+    checkpoint_stats: &mut OpencodeStats,
+    checkpoint_sessions: &mut HashSet<String>,
+) {
+    while pending_rowids.len() > MAX_PENDING_MESSAGES {
+        let Some(evicted_rowid) = pending_rowids.pop_first() else {
+            break;
+        };
+        if let Some(pos) = in_flight
+            .iter()
+            .position(|item| item.rowid == evicted_rowid)
+        {
+            let evicted = in_flight.remove(pos);
+            record_assistant_message(
+                evicted.msg,
+                evicted.session_id,
+                evicted.time_created,
+                checkpoint_stats,
+                checkpoint_sessions,
+            );
+        }
+    }
+}
+
+fn scan_fallback_session_table(
+    conn: &Connection,
+    table_name: &str,
+    stats: &mut OpencodeStats,
+    tracker: &mut OpencodeProgressTracker<'_>,
+) {
+    let query = format!(
+        "SELECT model, cost, tokens_input, tokens_output, tokens_reasoning, \
+         tokens_cache_read, tokens_cache_write, time_created FROM {}",
+        table_name
+    );
+    let Ok(mut stmt) = conn.prepare(&query) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, f64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, i64>(7)?,
+        ))
+    }) else {
+        return;
+    };
+
+    for row in rows.flatten() {
+        tracker.on_fallback_session();
+        let (
+            model_json,
+            raw_cost,
+            tokens_in,
+            tokens_out,
+            tokens_reasoning,
+            cache_read,
+            cache_write,
+            time_created,
+        ) = row;
+
+        stats.sessions_found += 1;
+
+        let model_name = model_json
+            .as_deref()
+            .map(parse_model_id)
+            .unwrap_or_else(|| "unknown".to_string());
+        let out_total = tokens_out + tokens_reasoning;
+        let cost = compute_opencode_cost(
+            Some(raw_cost),
+            &model_name,
+            tokens_in,
+            out_total,
+            cache_read,
+            cache_write,
+        );
+
+        let dt = DateTime::from_timestamp(
+            time_created / 1000,
+            ((time_created % 1000) * 1_000_000) as u32,
+        )
+        .map(|dt| dt.with_timezone(&Local))
+        .unwrap_or_else(Local::now);
+
+        let date_key = dt.format("%Y-%m-%d").to_string();
+        let month_key = dt.format("%Y-%m").to_string();
+
+        *stats.daily_costs.entry(date_key.clone()).or_insert(0.0) += cost;
+        *stats.monthly_costs.entry(month_key.clone()).or_insert(0.0) += cost;
+        stats.total_cost += cost;
+
+        let entry = TokenStats {
+            in_tokens: tokens_in,
+            out_tokens: out_total,
+            cache_read_tokens: cache_read,
+            cache_create_tokens: cache_write,
+        };
+
+        stats.daily_stats.entry(date_key).or_default().add(&entry);
+        stats
+            .monthly_stats
+            .entry(month_key)
+            .or_default()
+            .add(&entry);
+        stats.model_stats.entry(model_name).or_default().add(&entry);
+    }
+}
+
 fn parse_opencode_connection_with_path(
     conn: &Connection,
     prev: Option<&OpencodeCacheState>,
@@ -645,19 +967,53 @@ fn parse_opencode_connection_with_path(
         conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM message", [], |r| {
             r.get(0)
         });
-
     let max_part_rowid: i64 = conn
         .query_row("SELECT COALESCE(MAX(rowid), 0) FROM part", [], |r| r.get(0))
         .unwrap_or(0);
 
-    if let Ok(max_msg_rowid) = max_msg_rowid_res {
-        let latest_time_ms: i64 = if max_msg_rowid > 0 {
+    let max_v2_msg_rowid_res: Result<i64, _> = conn.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) FROM session_message",
+        [],
+        |r| r.get(0),
+    );
+    let max_v2_part_rowid: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM session_part",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let has_v1 = max_msg_rowid_res.is_ok();
+    let has_v2 = max_v2_msg_rowid_res.is_ok();
+
+    if has_v1 || has_v2 {
+        let max_msg_rowid = max_msg_rowid_res.unwrap_or(0);
+        let max_v2_msg_rowid = max_v2_msg_rowid_res.unwrap_or(0);
+
+        let v1_latest_ms: i64 = if has_v1 && max_msg_rowid > 0 {
             conn.query_row(
                 "SELECT time_created FROM message WHERE rowid = ?1",
                 [max_msg_rowid],
                 |r| r.get(0),
             )
-            .unwrap_or_else(|_| Local::now().timestamp_millis())
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let v2_latest_ms: i64 = if has_v2 && max_v2_msg_rowid > 0 {
+            conn.query_row(
+                "SELECT time_created FROM session_message WHERE rowid = ?1",
+                [max_v2_msg_rowid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let latest_time_ms = v1_latest_ms.max(v2_latest_ms).max(0);
+        let latest_time_ms = if latest_time_ms > 0 {
+            latest_time_ms
         } else {
             Local::now().timestamp_millis()
         };
@@ -665,79 +1021,124 @@ fn parse_opencode_connection_with_path(
         let mut cache_state = match prev {
             Some(p)
                 if max_msg_rowid >= p.checkpoint_msg_rowid
-                    && max_part_rowid >= p.checkpoint_part_rowid =>
+                    && max_part_rowid >= p.checkpoint_part_rowid
+                    && max_v2_msg_rowid >= p.checkpoint_v2_msg_rowid
+                    && max_v2_part_rowid >= p.checkpoint_v2_part_rowid =>
             {
                 p.clone()
             }
             _ => OpencodeCacheState::default(),
         };
 
+        let total_msg_start =
+            cache_state.checkpoint_msg_rowid + cache_state.checkpoint_v2_msg_rowid;
+        let total_msg_end = max_msg_rowid + max_v2_msg_rowid;
+        let total_part_start =
+            cache_state.checkpoint_part_rowid + cache_state.checkpoint_v2_part_rowid;
+        let total_part_end = max_part_rowid + max_v2_part_rowid;
+
         let mut tracker = OpencodeProgressTracker::new(
             progress,
-            cache_state.checkpoint_msg_rowid,
-            max_msg_rowid,
-            cache_state.checkpoint_part_rowid,
-            max_part_rowid,
+            total_msg_start,
+            total_msg_end,
+            total_part_start,
+            total_part_end,
         );
 
         let mut in_flight: Vec<InFlightMessage> = Vec::new();
-        resolve_pending_messages(conn, &mut cache_state, &mut in_flight, latest_time_ms);
-
-        let target_msg_cp = max_msg_rowid.saturating_sub(MSG_TAIL_WINDOW);
-        if target_msg_cp > cache_state.checkpoint_msg_rowid {
-            let prev_cp = cache_state.checkpoint_msg_rowid;
-            scan_message_range(
-                conn,
-                prev_cp,
-                target_msg_cp,
-                &mut cache_state.checkpoint_stats,
-                &mut cache_state.checkpoint_sessions,
-                &mut tracker,
-                Some(PendingCheckpointCtx {
-                    pending_rowids: &mut cache_state.pending_msg_rowids,
-                    in_flight: &mut in_flight,
-                    latest_time_ms,
-                }),
-            );
-            cache_state.checkpoint_msg_rowid = target_msg_cp;
+        if has_v1 {
+            resolve_pending_messages(conn, &mut cache_state, &mut in_flight, latest_time_ms);
+        }
+        let mut in_flight_v2: Vec<InFlightMessage> = Vec::new();
+        if has_v2 {
+            resolve_pending_v2_messages(conn, &mut cache_state, &mut in_flight_v2, latest_time_ms);
         }
 
-        while cache_state.pending_msg_rowids.len() > MAX_PENDING_MESSAGES {
-            let Some(evicted_rowid) = cache_state.pending_msg_rowids.pop_first() else {
-                break;
-            };
-            if let Some(pos) = in_flight
-                .iter()
-                .position(|item| item.rowid == evicted_rowid)
-            {
-                let evicted = in_flight.remove(pos);
-                record_assistant_message(
-                    evicted.msg,
-                    evicted.session_id,
-                    evicted.time_created,
+        if has_v1 {
+            let target_msg_cp = max_msg_rowid.saturating_sub(MSG_TAIL_WINDOW);
+            if target_msg_cp > cache_state.checkpoint_msg_rowid {
+                let prev_cp = cache_state.checkpoint_msg_rowid;
+                scan_message_range(
+                    conn,
+                    prev_cp,
+                    target_msg_cp,
                     &mut cache_state.checkpoint_stats,
                     &mut cache_state.checkpoint_sessions,
+                    &mut tracker,
+                    Some(PendingCheckpointCtx {
+                        pending_rowids: &mut cache_state.pending_msg_rowids,
+                        in_flight: &mut in_flight,
+                        latest_time_ms,
+                    }),
                 );
+                cache_state.checkpoint_msg_rowid = target_msg_cp;
+            }
+            evict_excess_pending(
+                &mut cache_state.pending_msg_rowids,
+                &mut in_flight,
+                &mut cache_state.checkpoint_stats,
+                &mut cache_state.checkpoint_sessions,
+            );
+
+            let target_part_cp = max_part_rowid.saturating_sub(PART_TAIL_WINDOW);
+            if target_part_cp > cache_state.checkpoint_part_rowid {
+                let prev_cp = cache_state.checkpoint_part_rowid;
+                scan_part_range(
+                    conn,
+                    prev_cp,
+                    target_part_cp,
+                    &mut cache_state.checkpoint_stats.languages,
+                    &mut tracker,
+                );
+                cache_state.checkpoint_part_rowid = target_part_cp;
             }
         }
 
-        let target_part_cp = max_part_rowid.saturating_sub(PART_TAIL_WINDOW);
-        if target_part_cp > cache_state.checkpoint_part_rowid {
-            let prev_cp = cache_state.checkpoint_part_rowid;
-            scan_part_range(
-                conn,
-                prev_cp,
-                target_part_cp,
-                &mut cache_state.checkpoint_stats.languages,
-                &mut tracker,
+        if has_v2 {
+            let target_v2_msg_cp = max_v2_msg_rowid.saturating_sub(MSG_TAIL_WINDOW);
+            if target_v2_msg_cp > cache_state.checkpoint_v2_msg_rowid {
+                let prev_cp = cache_state.checkpoint_v2_msg_rowid;
+                scan_v2_message_range(
+                    conn,
+                    (prev_cp, target_v2_msg_cp),
+                    &mut cache_state.checkpoint_stats,
+                    &mut cache_state.checkpoint_sessions,
+                    &mut tracker,
+                    max_msg_rowid,
+                    Some(PendingCheckpointCtx {
+                        pending_rowids: &mut cache_state.pending_v2_msg_rowids,
+                        in_flight: &mut in_flight_v2,
+                        latest_time_ms,
+                    }),
+                );
+                cache_state.checkpoint_v2_msg_rowid = target_v2_msg_cp;
+            }
+            evict_excess_pending(
+                &mut cache_state.pending_v2_msg_rowids,
+                &mut in_flight_v2,
+                &mut cache_state.checkpoint_stats,
+                &mut cache_state.checkpoint_sessions,
             );
-            cache_state.checkpoint_part_rowid = target_part_cp;
+
+            let target_v2_part_cp = max_v2_part_rowid.saturating_sub(PART_TAIL_WINDOW);
+            if target_v2_part_cp > cache_state.checkpoint_v2_part_rowid {
+                let prev_cp = cache_state.checkpoint_v2_part_rowid;
+                scan_v2_part_range(
+                    conn,
+                    prev_cp,
+                    target_v2_part_cp,
+                    &mut cache_state.checkpoint_stats.languages,
+                    &mut tracker,
+                    max_part_rowid,
+                );
+                cache_state.checkpoint_v2_part_rowid = target_v2_part_cp;
+            }
         }
 
         let mut live_stats = cache_state.checkpoint_stats.clone();
         let mut live_sessions = cache_state.checkpoint_sessions.clone();
 
-        for item in in_flight {
+        for item in in_flight.into_iter().chain(in_flight_v2) {
             record_assistant_message(
                 item.msg,
                 item.session_id,
@@ -747,7 +1148,7 @@ fn parse_opencode_connection_with_path(
             );
         }
 
-        if max_msg_rowid > cache_state.checkpoint_msg_rowid {
+        if has_v1 && max_msg_rowid > cache_state.checkpoint_msg_rowid {
             scan_message_range(
                 conn,
                 cache_state.checkpoint_msg_rowid,
@@ -758,9 +1159,20 @@ fn parse_opencode_connection_with_path(
                 None,
             );
         }
+        if has_v2 && max_v2_msg_rowid > cache_state.checkpoint_v2_msg_rowid {
+            scan_v2_message_range(
+                conn,
+                (cache_state.checkpoint_v2_msg_rowid, max_v2_msg_rowid),
+                &mut live_stats,
+                &mut live_sessions,
+                &mut tracker,
+                max_msg_rowid,
+                None,
+            );
+        }
         live_stats.sessions_found = live_sessions.len();
 
-        if max_part_rowid > cache_state.checkpoint_part_rowid {
+        if has_v1 && max_part_rowid > cache_state.checkpoint_part_rowid {
             scan_part_range(
                 conn,
                 cache_state.checkpoint_part_rowid,
@@ -769,90 +1181,40 @@ fn parse_opencode_connection_with_path(
                 &mut tracker,
             );
         }
+        if has_v2 && max_v2_part_rowid > cache_state.checkpoint_v2_part_rowid {
+            scan_v2_part_range(
+                conn,
+                cache_state.checkpoint_v2_part_rowid,
+                max_v2_part_rowid,
+                &mut live_stats.languages,
+                &mut tracker,
+                max_part_rowid,
+            );
+        }
 
         tracker.finish();
         return Some((live_stats, cache_state));
     }
 
-    // Fallback to `session` table if `message` table is not present
+    // Fallback to `session` and `session_v2` tables if message tables are not present
     let mut stats = OpencodeStats::default();
-    let mut tracker = OpencodeProgressTracker::new(progress, 0, 0, 0, max_part_rowid);
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT model, cost, tokens_input, tokens_output, tokens_reasoning, \
-         tokens_cache_read, tokens_cache_write, time_created FROM session",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, f64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                tracker.on_fallback_session();
-                let (
-                    model_json,
-                    raw_cost,
-                    tokens_in,
-                    tokens_out,
-                    tokens_reasoning,
-                    cache_read,
-                    cache_write,
-                    time_created,
-                ) = row;
-
-                stats.sessions_found += 1;
-
-                let model_name = parse_model_id(&model_json);
-                let out_total = tokens_out + tokens_reasoning;
-                let cost = compute_opencode_cost(
-                    Some(raw_cost),
-                    &model_name,
-                    tokens_in,
-                    out_total,
-                    cache_read,
-                    cache_write,
-                );
-
-                let dt = DateTime::from_timestamp(
-                    time_created / 1000,
-                    ((time_created % 1000) * 1_000_000) as u32,
-                )
-                .map(|dt| dt.with_timezone(&Local))
-                .unwrap_or_else(Local::now);
-
-                let date_key = dt.format("%Y-%m-%d").to_string();
-                let month_key = dt.format("%Y-%m").to_string();
-
-                *stats.daily_costs.entry(date_key.clone()).or_insert(0.0) += cost;
-                *stats.monthly_costs.entry(month_key.clone()).or_insert(0.0) += cost;
-                stats.total_cost += cost;
-
-                let entry = TokenStats {
-                    in_tokens: tokens_in,
-                    out_tokens: out_total,
-                    cache_read_tokens: cache_read,
-                    cache_create_tokens: cache_write,
-                };
-
-                stats.daily_stats.entry(date_key).or_default().add(&entry);
-                stats
-                    .monthly_stats
-                    .entry(month_key)
-                    .or_default()
-                    .add(&entry);
-                stats.model_stats.entry(model_name).or_default().add(&entry);
-            }
-        }
-    }
+    let mut tracker =
+        OpencodeProgressTracker::new(progress, 0, 0, 0, max_part_rowid + max_v2_part_rowid);
+    scan_fallback_session_table(conn, "session", &mut stats, &mut tracker);
+    scan_fallback_session_table(conn, "session_v2", &mut stats, &mut tracker);
 
     if max_part_rowid > 0 {
         scan_part_range(conn, 0, max_part_rowid, &mut stats.languages, &mut tracker);
+    }
+    if max_v2_part_rowid > 0 {
+        scan_v2_part_range(
+            conn,
+            0,
+            max_v2_part_rowid,
+            &mut stats.languages,
+            &mut tracker,
+            max_part_rowid,
+        );
     }
 
     tracker.finish();
@@ -1669,5 +2031,534 @@ mod tests {
         let stats = parse_opencode_connection(&conn).unwrap();
         // 0.1M * $3.00 + 0.01M * $15.00 + 0.2M * $0.15 = 0.30 + 0.15 + 0.03 = $0.48
         assert!((stats.total_cost - 0.48).abs() < 1e-9);
+    }
+
+    fn create_v1_schema(conn: &Connection) {
+        conn.execute(
+            "CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                model TEXT,
+                cost REAL,
+                tokens_input INTEGER,
+                tokens_output INTEGER,
+                tokens_reasoning INTEGER,
+                tokens_cache_read INTEGER,
+                tokens_cache_write INTEGER,
+                time_created INTEGER
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                data TEXT,
+                time_created INTEGER
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                message_id TEXT,
+                data TEXT,
+                time_created INTEGER
+            )",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn create_v2_schema(conn: &Connection) {
+        conn.execute(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                model TEXT,
+                cost REAL DEFAULT 0 NOT NULL,
+                tokens_input INTEGER DEFAULT 0 NOT NULL,
+                tokens_output INTEGER DEFAULT 0 NOT NULL,
+                tokens_reasoning INTEGER DEFAULT 0 NOT NULL,
+                tokens_cache_read INTEGER DEFAULT 0 NOT NULL,
+                tokens_cache_write INTEGER DEFAULT 0 NOT NULL,
+                time_created INTEGER NOT NULL
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal)
+            )",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_opencode_v2_only_db_parsing_and_incremental() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_v2_schema(&conn);
+
+        let day1_ms: i64 = 1796000000000;
+        let day2_ms: i64 = 1796086400000;
+
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, time_created) VALUES (?1, NULL, ?2)",
+            ("ses-v2-alpha", day1_ms),
+        )
+        .unwrap();
+
+        // Non-assistant rows must be ignored
+        let user_msg = serde_json::json!({
+            "time": { "created": day1_ms },
+            "text": "refactor widget parser",
+            "files": [],
+            "agents": []
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES (?1, ?2, 'user', 1, ?3, ?3, ?4)",
+            ("msg-u1", "ses-v2-alpha", day1_ms, user_msg),
+        )
+        .unwrap();
+
+        let idle_msg = serde_json::json!({
+            "time": { "created": day1_ms + 500 },
+            "outcome": "succeeded"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES (?1, ?2, 'idle', 2, ?3, ?3, ?4)",
+            ("msg-i1", "ses-v2-alpha", day1_ms + 500, idle_msg),
+        )
+        .unwrap();
+
+        // Assistant message using v2 schema: no `role` in JSON, `model` object instead of `modelID`
+        let assistant_1 = serde_json::json!({
+            "time": {
+                "created": day1_ms + 1000,
+                "firstToken": day1_ms + 1200,
+                "streamed": day1_ms + 1800,
+                "completed": day1_ms + 2000
+            },
+            "agent": "build",
+            "model": {
+                "id": "gemini-helium",
+                "providerID": "google",
+                "variant": "default"
+            },
+            "content": [],
+            "finish": "tool-calls",
+            "rawFinish": "requires_action",
+            "cost": 0.015,
+            "tokens": {
+                "input": 2000,
+                "output": 100,
+                "reasoning": 50,
+                "cache": { "read": 40000, "write": 0 }
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES (?1, ?2, 'assistant', 3, ?3, ?3, ?4)",
+            ("msg-a1", "ses-v2-alpha", day1_ms + 1000, assistant_1),
+        )
+        .unwrap();
+
+        // v2 tool part using `name: "edit"` (must be counted by language analyzer)
+        let edit_part = serde_json::json!({
+            "type": "tool",
+            "id": "call_001",
+            "name": "edit",
+            "executed": false,
+            "state": {
+                "status": "completed",
+                "input": {
+                    "path": "src/widget.rs",
+                    "newString": "pub fn render() -> bool { true }"
+                },
+                "content": [{ "type": "text", "text": "ok" }]
+            },
+            "time": { "created": day1_ms + 1500, "completed": day1_ms + 1600 }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) \
+             VALUES (?1, ?2, 0, 'tool', 'call_001', ?3, ?3, ?4)",
+            ("msg-a1", "ses-v2-alpha", day1_ms + 1500, edit_part),
+        )
+        .unwrap();
+
+        // Read-only tool part using `name: "read"` (must NOT be counted as an edit)
+        let read_part = serde_json::json!({
+            "type": "tool",
+            "id": "call_002",
+            "name": "read",
+            "executed": false,
+            "state": {
+                "status": "completed",
+                "input": { "path": "notes/readme.md" },
+                "content": [{ "type": "text", "text": "example" }]
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) \
+             VALUES (?1, ?2, 1, 'tool', 'call_002', ?3, ?3, ?4)",
+            ("msg-a1", "ses-v2-alpha", day1_ms + 1600, read_part),
+        )
+        .unwrap();
+
+        let (stats, cache) = parse_opencode_connection_incremental(&conn, None).unwrap();
+        assert_eq!(stats.sessions_found, 1);
+        assert!((stats.total_cost - 0.015).abs() < 1e-9);
+        let model_stat = stats.model_stats.get("gemini-helium").unwrap();
+        assert_eq!(model_stat.in_tokens, 2000);
+        assert_eq!(model_stat.out_tokens, 150);
+        assert_eq!(model_stat.cache_read_tokens, 40000);
+        assert_eq!(
+            stats.languages.stats.get("Rust").map(|s| s.bytes),
+            Some("pub fn render() -> bool { true }".len())
+        );
+        assert!(!stats.languages.stats.contains_key("Markdown"));
+
+        // Incremental update: add a second day assistant message and a `write` tool part
+        let assistant_2 = serde_json::json!({
+            "time": { "created": day2_ms, "completed": day2_ms + 1000 },
+            "agent": "build",
+            "model": { "id": "gemini-helium", "providerID": "google" },
+            "finish": "stop",
+            "cost": 0.025,
+            "tokens": {
+                "input": 3000,
+                "output": 400,
+                "reasoning": 100,
+                "cache": { "read": 10000, "write": 0 }
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES (?1, ?2, 'assistant', 4, ?3, ?3, ?4)",
+            ("msg-a2", "ses-v2-alpha", day2_ms, assistant_2),
+        )
+        .unwrap();
+
+        let write_part = serde_json::json!({
+            "type": "tool",
+            "id": "call_003",
+            "name": "write",
+            "state": {
+                "status": "completed",
+                "input": {
+                    "path": "scripts/helper.py",
+                    "content": "print('ok')\n"
+                }
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) \
+             VALUES (?1, ?2, 0, 'tool', 'call_003', ?3, ?3, ?4)",
+            ("msg-a2", "ses-v2-alpha", day2_ms + 100, write_part),
+        )
+        .unwrap();
+
+        let (stats_inc, _) = parse_opencode_connection_incremental(&conn, Some(&cache)).unwrap();
+        let stats_cold = parse_opencode_connection(&conn).unwrap();
+        assert!((stats_inc.total_cost - 0.04).abs() < 1e-9);
+        assert!((stats_inc.total_cost - stats_cold.total_cost).abs() < 1e-9);
+        assert_eq!(
+            stats_inc.model_stats.get("gemini-helium").unwrap().total(),
+            stats_cold.model_stats.get("gemini-helium").unwrap().total()
+        );
+        assert_eq!(
+            stats_inc.languages.stats.get("Python").map(|s| s.bytes),
+            Some("print('ok')\n".len())
+        );
+    }
+
+    #[test]
+    fn test_opencode_hybrid_v1_and_v2_db_coexistence() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_v1_schema(&conn);
+        create_v2_schema(&conn);
+
+        let ts_v1: i64 = 1795000000000;
+        let ts_v2: i64 = 1796000000000;
+
+        conn.execute(
+            "INSERT INTO session (id, model, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, time_created) \
+             VALUES ('ses-v1-one', 'gemini-4-neon', 0, 0, 0, 0, 0, 0, ?1)",
+            [ts_v1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, time_created) VALUES ('ses-v2-one', NULL, ?1)",
+            [ts_v2],
+        )
+        .unwrap();
+
+        let v1_msg = serde_json::json!({
+            "role": "assistant",
+            "modelID": "gemini-4-neon",
+            "providerID": "google",
+            "cost": 0.10,
+            "tokens": { "input": 1000, "output": 200, "reasoning": 50, "cache": { "read": 500, "write": 0 } },
+            "time": { "created": ts_v1, "completed": ts_v1 + 500 },
+            "finish": "stop"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO message (id, session_id, data, time_created) VALUES ('m-v1-1', 'ses-v1-one', ?1, ?2)",
+            (v1_msg, ts_v1),
+        )
+        .unwrap();
+
+        let v1_part = serde_json::json!({
+            "type": "patch",
+            "path": "src/legacy.rs",
+            "bytes": 120
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO part (id, message_id, data, time_created) VALUES ('p-v1-1', 'm-v1-1', ?1, ?2)",
+            (v1_part, ts_v1),
+        )
+        .unwrap();
+
+        let v2_msg = serde_json::json!({
+            "model": { "id": "gemini-helium", "providerID": "google" },
+            "cost": 0.05,
+            "tokens": { "input": 2000, "output": 300, "reasoning": 100, "cache": { "read": 1000, "write": 0 } },
+            "time": { "created": ts_v2, "completed": ts_v2 + 500 },
+            "finish": "stop"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('m-v2-1', 'ses-v2-one', 'assistant', 1, ?1, ?1, ?2)",
+            (ts_v2, v2_msg),
+        )
+        .unwrap();
+
+        let v2_part = serde_json::json!({
+            "type": "tool",
+            "id": "call_v2_1",
+            "name": "edit",
+            "state": {
+                "status": "completed",
+                "input": { "path": "src/modern.rs", "newString": "fn run() {}" }
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) \
+             VALUES ('m-v2-1', 'ses-v2-one', 0, 'tool', 'call_v2_1', ?1, ?1, ?2)",
+            (ts_v2, v2_part),
+        )
+        .unwrap();
+
+        let session_count = count_opencode_sessions_conn(&conn);
+        assert_eq!(session_count, 2);
+
+        let progress = AtomicU32::new(0);
+        let (stats, state) = parse_opencode_connection_incremental_with_progress(
+            &conn,
+            None,
+            Some((&progress, session_count as u32)),
+        )
+        .unwrap();
+
+        assert_eq!(stats.sessions_found, 2);
+        assert_eq!(progress.load(Ordering::Relaxed), 2);
+        assert!((stats.total_cost - 0.15).abs() < 1e-9);
+        assert!(stats.model_stats.contains_key("gemini-4-neon"));
+        assert!(stats.model_stats.contains_key("gemini-helium"));
+        assert_eq!(
+            stats.languages.stats.get("Rust").map(|s| s.bytes),
+            Some(120 + "fn run() {}".len())
+        );
+
+        // Re-running incremental with no new data must not double-count
+        let (stats_repeat, _) = parse_opencode_connection_incremental(&conn, Some(&state)).unwrap();
+        assert!((stats_repeat.total_cost - 0.15).abs() < 1e-9);
+        assert_eq!(stats_repeat.sessions_found, 2);
+    }
+
+    #[test]
+    fn test_opencode_v2_inflight_parent_checkpoint_recovery() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_v2_schema(&conn);
+
+        let base_ms: i64 = 1796500000000;
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, time_created) VALUES ('ses-p', NULL, ?1)",
+            [base_ms],
+        )
+        .unwrap();
+        for idx in 1..=2 {
+            conn.execute(
+                "INSERT INTO session_v2 (id, parent_id, time_created) VALUES (?1, 'ses-p', ?2)",
+                (format!("ses-child-{}", idx), base_ms + idx * 1000),
+            )
+            .unwrap();
+        }
+
+        let inflight = serde_json::json!({
+            "model": { "id": "gemini-helium", "providerID": "google" },
+            "cost": 0,
+            "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+            "time": { "created": base_ms }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('m-parent', 'ses-p', 'assistant', 1, ?1, ?1, ?2)",
+            (base_ms, inflight),
+        )
+        .unwrap();
+
+        for i in 1..=80 {
+            let sid = format!("ses-child-{}", (i % 2) + 1);
+            let ts = base_ms + (i as i64) * 1000;
+            let child = serde_json::json!({
+                "model": { "id": "gemini-helium", "providerID": "google" },
+                "cost": 0.02,
+                "tokens": { "input": 500, "output": 100, "reasoning": 50, "cache": { "read": 0, "write": 0 } },
+                "time": { "created": ts, "completed": ts + 200 },
+                "finish": "tool-calls"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+                 VALUES (?1, ?2, 'assistant', ?3, ?4, ?4, ?5)",
+                (format!("m-child-{}", i), sid, i, ts, child),
+            )
+            .unwrap();
+        }
+
+        let (during, state_during) = parse_opencode_connection_incremental(&conn, None).unwrap();
+        assert!(state_during.checkpoint_v2_msg_rowid > 1);
+        assert!(state_during.pending_v2_msg_rowids.contains(&1));
+        assert_eq!(during.sessions_found, 3);
+        assert!((during.total_cost - 1.60).abs() < 1e-9);
+
+        let completed = serde_json::json!({
+            "model": { "id": "gemini-helium", "providerID": "google" },
+            "cost": 0.40,
+            "tokens": { "input": 10000, "output": 1000, "reasoning": 500, "cache": { "read": 0, "write": 0 } },
+            "time": { "created": base_ms, "completed": base_ms + 90000 },
+            "finish": "stop"
+        })
+        .to_string();
+        conn.execute(
+            "UPDATE session_message SET data = ?1 WHERE id = 'm-parent'",
+            [completed],
+        )
+        .unwrap();
+
+        let (after, state_after) =
+            parse_opencode_connection_incremental(&conn, Some(&state_during)).unwrap();
+        assert!(state_after.pending_v2_msg_rowids.is_empty());
+        assert!((after.total_cost - 2.00).abs() < 1e-9);
+
+        let cold = parse_opencode_connection(&conn).unwrap();
+        assert!((after.total_cost - cold.total_cost).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_opencode_v2_zero_cost_fallback_gemini_helium() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_v2_schema(&conn);
+
+        let ts: i64 = 1796500000000;
+        let msg = serde_json::json!({
+            "model": { "id": "gemini-helium", "providerID": "google" },
+            "cost": 0.0,
+            "tokens": {
+                "input": 100_000,
+                "output": 5_000,
+                "reasoning": 5_000,
+                "cache": { "read": 200_000, "write": 0 }
+            },
+            "time": { "created": ts, "completed": ts + 1000 },
+            "finish": "stop"
+        })
+        .to_string();
+
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('m-1', 's-1', 'assistant', 1, ?1, ?1, ?2)",
+            (ts, msg),
+        )
+        .unwrap();
+
+        let stats = parse_opencode_connection(&conn).unwrap();
+        // 0.1M * $1.50 + 0.01M * $7.50 + 0.2M * $0.075 = 0.15 + 0.075 + 0.015 = $0.24
+        assert!((stats.total_cost - 0.24).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_opencode_v2_session_table_fallback() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                model TEXT,
+                cost REAL,
+                tokens_input INTEGER,
+                tokens_output INTEGER,
+                tokens_reasoning INTEGER,
+                tokens_cache_read INTEGER,
+                tokens_cache_write INTEGER,
+                time_created INTEGER
+            )",
+            [],
+        )
+        .unwrap();
+
+        let ts: i64 = 1796500000000;
+        conn.execute(
+            "INSERT INTO session_v2 (id, model, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, time_created) \
+             VALUES ('ses-fb-1', ?1, 0.25, 1000, 200, 50, 300, 0, ?2)",
+            (r#"{"id":"gemini-helium","providerID":"google"}"#, ts),
+        )
+        .unwrap();
+
+        let stats = parse_opencode_connection(&conn).unwrap();
+        assert_eq!(stats.sessions_found, 1);
+        assert!((stats.total_cost - 0.25).abs() < 1e-9);
+        assert_eq!(
+            stats.model_stats.get("gemini-helium").unwrap().out_tokens,
+            250
+        );
     }
 }

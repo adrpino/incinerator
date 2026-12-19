@@ -133,7 +133,7 @@ pub fn get_gemini_pricing(model: &str, input_count: i64) -> ModelPricing {
     let m = model.to_lowercase();
     let (input, output, cache) = if m.contains("neon") {
         (3.00, 15.00, 0.15)
-    } else if m.contains("hydrogen") {
+    } else if m.contains("hydrogen") || m.contains("helium") {
         (1.50, 7.50, 0.075)
     } else if m.contains("gemini-4") || m.contains("argon") || m.contains("carbon") {
         let now = chrono::Local::now();
@@ -198,7 +198,14 @@ pub fn get_gemini_pricing(model: &str, input_count: i64) -> ModelPricing {
 
 pub fn get_deepseek_pricing(model: &str) -> ModelPricing {
     let m = model.to_lowercase();
-    if m.contains("deepseek-v4-flash") {
+    if m.contains("deepseek-v4.1-flash") || m.contains("v4.1-flash") || m.contains("4.1-flash") {
+        ModelPricing {
+            input: 0.05,
+            output: 0.48,
+            cache_write: 0.0,
+            cache_read: 0.018,
+        }
+    } else if m.contains("deepseek-v4-flash") {
         ModelPricing {
             input: 0.14,
             output: 0.28,
@@ -491,6 +498,7 @@ pub fn get_pricing(model: &str, input_count: i64) -> ModelPricing {
         || m.contains("carbon")
         || m.contains("hydrogen")
         || m.contains("neon")
+        || m.contains("helium")
     {
         get_gemini_pricing(model, input_count)
     } else if m.contains("deepseek") {
@@ -530,6 +538,7 @@ pub fn get_pricing(model: &str, input_count: i64) -> ModelPricing {
             || m.contains("carbon")
             || m.contains("hydrogen")
             || m.contains("neon")
+            || m.contains("helium")
         {
             return p;
         }
@@ -579,6 +588,11 @@ mod tests {
 
         let p = get_pricing("deepseek/deepseek-v4-flash", 0);
         assert_eq!(p.input, 0.14);
+
+        let p = get_pricing("deepseek/deepseek-v4.1-flash", 0);
+        assert_eq!(p.input, 0.05);
+        assert_eq!(p.output, 0.48);
+        assert_eq!(p.cache_read, 0.018);
 
         let p = get_pricing("gpt-4o", 0);
         assert_eq!(p.input, 2.50);
@@ -647,6 +661,15 @@ mod tests {
             assert_eq!(p.input, 3.00, "Failed for {}", model);
             assert_eq!(p.output, 15.00, "Failed for {}", model);
             assert_eq!(p.cache_read, 0.15, "Failed for {}", model);
+            assert_eq!(p.cache_write, 0.0, "Failed for {}", model);
+        }
+
+        // Gemini Helium
+        for model in &["gemini-helium", "google/gemini-helium", "helium"] {
+            let p = get_pricing(model, 300_000);
+            assert_eq!(p.input, 1.50, "Failed for {}", model);
+            assert_eq!(p.output, 7.50, "Failed for {}", model);
+            assert_eq!(p.cache_read, 0.075, "Failed for {}", model);
             assert_eq!(p.cache_write, 0.0, "Failed for {}", model);
         }
 
@@ -933,6 +956,12 @@ mod tests {
 
     #[test]
     fn test_deepseek_pricing_logic() {
+        let p = get_deepseek_pricing("deepseek/deepseek-v4.1-flash");
+        assert_eq!(p.input, 0.05);
+        assert_eq!(p.output, 0.48);
+        assert_eq!(p.cache_read, 0.018);
+        assert_eq!(p.cache_write, 0.0);
+
         let p = get_deepseek_pricing("deepseek/deepseek-v4-flash");
         assert_eq!(p.input, 0.14);
         assert_eq!(p.output, 0.28);
@@ -1263,6 +1292,9 @@ mod tests {
             get_pricing("gemini-4-neon", 0);
             get_pricing("google/gemini-4-neon", 0);
             get_pricing("neon", 0);
+            get_pricing("gemini-helium", 0);
+            get_pricing("google/gemini-helium", 0);
+            get_pricing("helium", 0);
             get_pricing("gpt-6-astra", 0);
             get_pricing("gpt-6.1-sol", 0);
             get_pricing("gpt-6-sol", 0);
@@ -1378,6 +1410,20 @@ mod tests {
             assert_eq!(p.input, 3.00, "Failed for {} @ {}", model, ctx);
             assert_eq!(p.output, 15.00, "Failed for {} @ {}", model, ctx);
             assert_eq!(p.cache_read, 0.15, "Failed for {} @ {}", model, ctx);
+            assert_eq!(p.cache_write, 0.0, "Failed for {} @ {}", model, ctx);
+        }
+
+        // Gemini Helium (flat across <=200k and >200k context)
+        for &(model, ctx) in &[
+            ("gemini-helium", 0),
+            ("gemini-helium", 500_000),
+            ("google/gemini-helium", 0),
+            ("helium", 0),
+        ] {
+            let p = get_gemini_pricing(model, ctx);
+            assert_eq!(p.input, 1.50, "Failed for {} @ {}", model, ctx);
+            assert_eq!(p.output, 7.50, "Failed for {} @ {}", model, ctx);
+            assert_eq!(p.cache_read, 0.075, "Failed for {} @ {}", model, ctx);
             assert_eq!(p.cache_write, 0.0, "Failed for {} @ {}", model, ctx);
         }
 
