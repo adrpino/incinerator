@@ -1,5 +1,5 @@
 use chrono::{DateTime, Local};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Row};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -130,6 +130,8 @@ struct OpencodeMessageData {
     finish: Option<String>,
     #[serde(default)]
     error: Option<serde_json::Value>,
+    #[serde(default)]
+    status: Option<String>,
 }
 
 pub fn get_opencode_db_path() -> Option<PathBuf> {
@@ -353,6 +355,7 @@ impl<'a> OpencodeProgressTracker<'a> {
 
 struct InFlightMessage {
     rowid: i64,
+    is_compaction: bool,
     msg: OpencodeMessageData,
     session_id: Option<String>,
     time_created: i64,
@@ -371,7 +374,11 @@ fn is_message_in_flight(msg: &OpencodeMessageData, time_created: i64, latest_tim
     }
     let is_completed = msg.time.as_ref().and_then(|t| t.completed).is_some()
         || msg.finish.is_some()
-        || msg.error.is_some();
+        || msg.error.is_some()
+        || matches!(
+            msg.status.as_deref(),
+            Some("completed" | "failed" | "error" | "cancelled")
+        );
     if is_completed {
         return false;
     }
@@ -520,6 +527,7 @@ fn resolve_pending_messages(
         if is_message_in_flight(&msg, time_created, latest_time_ms) {
             in_flight.push(InFlightMessage {
                 rowid,
+                is_compaction: false,
                 msg,
                 session_id,
                 time_created,
@@ -586,6 +594,7 @@ fn scan_message_range(
                 ctx.pending_rowids.insert(rowid);
                 ctx.in_flight.push(InFlightMessage {
                     rowid,
+                    is_compaction: false,
                     msg,
                     session_id,
                     time_created,
@@ -662,6 +671,123 @@ fn scan_part_range(
     }
 }
 
+struct V2MessageRow {
+    rowid: i64,
+    session_id: Option<String>,
+    msg_type: String,
+    time_created: i64,
+    msg: OpencodeMessageData,
+}
+
+const V2_MESSAGE_SELECT_SQL: &str = "\
+    SELECT \
+      rowid, \
+      session_id, \
+      type, \
+      time_created, \
+      COALESCE(json_extract(data, '$.modelID'), json_extract(data, '$.model')), \
+      json_extract(data, '$.cost'), \
+      json_extract(data, '$.tokens.input'), \
+      json_extract(data, '$.tokens.output'), \
+      json_extract(data, '$.tokens.reasoning'), \
+      json_extract(data, '$.tokens.cache.read'), \
+      json_extract(data, '$.tokens.cache.write'), \
+      json_extract(data, '$.time.created'), \
+      json_extract(data, '$.time.completed'), \
+      json_extract(data, '$.finish'), \
+      json_extract(data, '$.error') IS NOT NULL, \
+      json_extract(data, '$.status') \
+    FROM session_message";
+
+fn read_v2_message_row(row: &Row<'_>) -> rusqlite::Result<V2MessageRow> {
+    let rowid: i64 = row.get(0)?;
+    let session_id: Option<String> = row.get(1)?;
+    let msg_type: String = row.get(2)?;
+    let time_created: i64 = row.get(3)?;
+    let model_raw: Option<String> = row.get(4)?;
+    let cost: Option<f64> = row.get(5)?;
+    let tokens_in: Option<i64> = row.get(6)?;
+    let tokens_out: Option<i64> = row.get(7)?;
+    let tokens_reasoning: Option<i64> = row.get(8)?;
+    let cache_read: Option<i64> = row.get(9)?;
+    let cache_write: Option<i64> = row.get(10)?;
+    let time_msg_created: Option<i64> = row.get(11)?;
+    let time_msg_completed: Option<i64> = row.get(12)?;
+    let finish: Option<String> = row.get(13)?;
+    let has_error: bool = row.get(14)?;
+    let status: Option<String> = row.get(15)?;
+
+    let cache = if cache_read.is_some() || cache_write.is_some() {
+        Some(OpencodeCacheTokens {
+            read: cache_read,
+            write: cache_write,
+        })
+    } else {
+        None
+    };
+
+    let tokens = if tokens_in.is_some()
+        || tokens_out.is_some()
+        || tokens_reasoning.is_some()
+        || cache.is_some()
+    {
+        Some(OpencodeTokens {
+            input: tokens_in,
+            output: tokens_out,
+            reasoning: tokens_reasoning,
+            cache,
+        })
+    } else {
+        None
+    };
+
+    let time = if time_msg_created.is_some() || time_msg_completed.is_some() {
+        Some(OpencodeMessageTime {
+            created: time_msg_created,
+            completed: time_msg_completed,
+        })
+    } else {
+        None
+    };
+
+    let msg = OpencodeMessageData {
+        role: None,
+        model_id: model_raw.map(OpencodeModelField::Str),
+        model: None,
+        cost,
+        tokens,
+        time,
+        finish,
+        error: if has_error {
+            Some(serde_json::Value::Bool(true))
+        } else {
+            None
+        },
+        status,
+    };
+
+    Ok(V2MessageRow {
+        rowid,
+        session_id,
+        msg_type,
+        time_created,
+        msg,
+    })
+}
+
+fn is_empty_compaction(msg: &OpencodeMessageData) -> bool {
+    let has_cost = msg.cost.is_some_and(|c| c > 0.0);
+    let has_tokens = msg.tokens.as_ref().is_some_and(|t| {
+        t.input.unwrap_or(0) > 0
+            || t.output.unwrap_or(0) > 0
+            || t.reasoning.unwrap_or(0) > 0
+            || t.cache
+                .as_ref()
+                .is_some_and(|c| c.read.unwrap_or(0) > 0 || c.write.unwrap_or(0) > 0)
+    });
+    !has_cost && !has_tokens
+}
+
 fn resolve_pending_v2_messages(
     conn: &Connection,
     cache_state: &mut OpencodeCacheState,
@@ -672,47 +798,39 @@ fn resolve_pending_v2_messages(
         return;
     }
 
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT session_id, data, time_created \
-         FROM session_message \
-         WHERE rowid = ?1 AND type = 'assistant' AND LENGTH(data) < 65536",
-    ) else {
+    let sql = format!(
+        "{} WHERE rowid = ?1 AND type IN ('assistant', 'compaction')",
+        V2_MESSAGE_SELECT_SQL
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return;
     };
 
     let rowids: Vec<i64> = cache_state.pending_v2_msg_rowids.iter().copied().collect();
     for rowid in rowids {
-        let row_res = stmt.query_row([rowid], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        });
-
-        let Ok((session_id, data_str, time_created)) = row_res else {
+        let Ok(parsed) = stmt.query_row([rowid], read_v2_message_row) else {
             cache_state.pending_v2_msg_rowids.remove(&rowid);
             continue;
         };
 
-        let Ok(msg) = serde_json::from_str::<OpencodeMessageData>(&data_str) else {
-            cache_state.pending_v2_msg_rowids.remove(&rowid);
-            continue;
-        };
-
-        if is_message_in_flight(&msg, time_created, latest_time_ms) {
+        let is_compaction = parsed.msg_type == "compaction";
+        if is_message_in_flight(&parsed.msg, parsed.time_created, latest_time_ms) {
             in_flight.push(InFlightMessage {
-                rowid,
-                msg,
-                session_id,
-                time_created,
+                rowid: parsed.rowid,
+                is_compaction,
+                msg: parsed.msg,
+                session_id: parsed.session_id,
+                time_created: parsed.time_created,
             });
         } else {
             cache_state.pending_v2_msg_rowids.remove(&rowid);
+            if is_compaction && is_empty_compaction(&parsed.msg) {
+                continue;
+            }
             record_assistant_message(
-                msg,
-                session_id,
-                time_created,
+                parsed.msg,
+                parsed.session_id,
+                parsed.time_created,
                 &mut cache_state.checkpoint_stats,
                 &mut cache_state.checkpoint_sessions,
             );
@@ -733,48 +851,47 @@ fn scan_v2_message_range(
         return true;
     }
 
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT rowid, session_id, data, time_created \
-         FROM session_message \
-         WHERE rowid > ?1 AND rowid <= ?2 \
-           AND type = 'assistant' \
-           AND LENGTH(data) < 65536",
-    ) else {
+    let sql = format!(
+        "{} WHERE rowid > ?1 AND rowid <= ?2 AND type IN ('assistant', 'compaction')",
+        V2_MESSAGE_SELECT_SQL
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return false;
     };
 
-    let Ok(rows) = stmt.query_map([start_rowid, end_rowid], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-        ))
-    }) else {
+    let Ok(rows) = stmt.query_map([start_rowid, end_rowid], read_v2_message_row) else {
         return false;
     };
 
-    for row in rows.flatten() {
-        let (rowid, session_id, data_str, time_created) = row;
-        tracker.on_message_rowid(msg_progress_offset + rowid);
-        let Ok(msg) = serde_json::from_str::<OpencodeMessageData>(&data_str) else {
-            continue;
-        };
+    for parsed in rows.flatten() {
+        tracker.on_message_rowid(msg_progress_offset + parsed.rowid);
+        let is_compaction = parsed.msg_type == "compaction";
 
         if let Some(ref mut ctx) = pending_ctx {
-            if is_message_in_flight(&msg, time_created, ctx.latest_time_ms) {
-                ctx.pending_rowids.insert(rowid);
+            if is_message_in_flight(&parsed.msg, parsed.time_created, ctx.latest_time_ms) {
+                ctx.pending_rowids.insert(parsed.rowid);
                 ctx.in_flight.push(InFlightMessage {
-                    rowid,
-                    msg,
-                    session_id,
-                    time_created,
+                    rowid: parsed.rowid,
+                    is_compaction,
+                    msg: parsed.msg,
+                    session_id: parsed.session_id,
+                    time_created: parsed.time_created,
                 });
                 continue;
             }
         }
 
-        record_assistant_message(msg, session_id, time_created, stats, unique_sessions);
+        if is_compaction && is_empty_compaction(&parsed.msg) {
+            continue;
+        }
+
+        record_assistant_message(
+            parsed.msg,
+            parsed.session_id,
+            parsed.time_created,
+            stats,
+            unique_sessions,
+        );
     }
 
     true
@@ -858,6 +975,9 @@ fn evict_excess_pending(
             .position(|item| item.rowid == evicted_rowid)
         {
             let evicted = in_flight.remove(pos);
+            if evicted.is_compaction && is_empty_compaction(&evicted.msg) {
+                continue;
+            }
             record_assistant_message(
                 evicted.msg,
                 evicted.session_id,
@@ -1139,6 +1259,9 @@ fn parse_opencode_connection_with_path(
         let mut live_sessions = cache_state.checkpoint_sessions.clone();
 
         for item in in_flight.into_iter().chain(in_flight_v2) {
+            if item.is_compaction && is_empty_compaction(&item.msg) {
+                continue;
+            }
             record_assistant_message(
                 item.msg,
                 item.session_id,
@@ -2560,5 +2683,368 @@ mod tests {
             stats.model_stats.get("gemini-helium").unwrap().out_tokens,
             250
         );
+    }
+
+    #[test]
+    fn test_opencode_v2_large_subagent_messages_not_dropped() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_v2_schema(&conn);
+
+        let base_ms: i64 = 1794400000000;
+        let padding_reasoning = "Analyzing module structure and control flow. ".repeat(2200);
+        let padding_text = "Verified behavior across handlers and helpers. ".repeat(800);
+
+        // Parent session + child explore subagent session (mirrors real v2 parent_id structure)
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, time_created) VALUES (?1, NULL, ?2)",
+            ("ses-parent-anon", base_ms),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, time_created) VALUES (?1, 'ses-parent-anon', ?2)",
+            ("ses-child-anon", base_ms + 1000),
+        )
+        .unwrap();
+
+        // Older v2 parent assistant message with large inline content (> 65536 bytes)
+        let parent_large = serde_json::json!({
+            "agent": "build",
+            "model": { "id": "gemini-4-carbon", "providerID": "google", "variant": "default" },
+            "content": [
+                { "type": "reasoning", "text": padding_reasoning },
+                { "type": "text", "text": padding_text }
+            ],
+            "snapshot": { "start": "0000000000000000000000000000000000000001", "end": "0000000000000000000000000000000000000001", "files": [] },
+            "finish": "tool-calls",
+            "cost": 0.42,
+            "tokens": { "input": 12000, "output": 800, "reasoning": 2200, "cache": { "read": 50000, "write": 0 } },
+            "time": { "created": base_ms, "completed": base_ms + 5000 }
+        })
+        .to_string();
+        assert!(parent_large.len() > 65536);
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('msg-parent-large', 'ses-parent-anon', 'assistant', 1, ?1, ?2, ?3)",
+            (base_ms, base_ms + 5000, parent_large),
+        )
+        .unwrap();
+
+        // Older v2 child subagent assistant message with large inline content (> 65536 bytes)
+        let child_large = serde_json::json!({
+            "agent": "explore",
+            "model": { "id": "gemini-4-carbon", "providerID": "google", "variant": "default" },
+            "content": [
+                { "type": "reasoning", "text": padding_reasoning },
+                { "type": "text", "text": padding_text }
+            ],
+            "snapshot": { "start": "0000000000000000000000000000000000000001", "end": "0000000000000000000000000000000000000001", "files": [] },
+            "finish": "tool-calls",
+            "cost": 1.15,
+            "tokens": { "input": 80000, "output": 1200, "reasoning": 3800, "cache": { "read": 240000, "write": 0 } },
+            "time": { "created": base_ms + 2000, "completed": base_ms + 9000 }
+        })
+        .to_string();
+        assert!(child_large.len() > 65536);
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('msg-child-large', 'ses-child-anon', 'assistant', 1, ?1, ?2, ?3)",
+            (base_ms + 2000, base_ms + 9000, child_large),
+        )
+        .unwrap();
+
+        // Newer v2 child subagent message with empty content array (~500 bytes, parts live in session_part)
+        let child_small = serde_json::json!({
+            "time": {
+                "created": base_ms + 10000,
+                "firstToken": base_ms + 12000,
+                "streamed": base_ms + 14000,
+                "completed": base_ms + 14100
+            },
+            "agent": "explore",
+            "model": { "id": "gemini-helium", "providerID": "google", "variant": "default" },
+            "content": [],
+            "snapshot": { "start": "0000000000000000000000000000000000000002", "end": "0000000000000000000000000000000000000002", "files": [] },
+            "finish": "tool-calls",
+            "rawFinish": "requires_action",
+            "native": {},
+            "cost": 0.03,
+            "tokens": { "input": 4000, "output": 200, "reasoning": 300, "cache": { "read": 15000, "write": 0 } }
+        })
+        .to_string();
+        assert!(child_small.len() < 1024);
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('msg-child-small', 'ses-child-anon', 'assistant', 2, ?1, ?2, ?3)",
+            (base_ms + 10000, base_ms + 14100, child_small),
+        )
+        .unwrap();
+
+        // Synthetic subagent result message in parent session (must not add tokens/cost)
+        let synthetic_result = serde_json::json!({
+            "metadata": {
+                "source": "subagent",
+                "childID": "ses-child-anon",
+                "agent": "Explore",
+                "state": "completed"
+            },
+            "time": { "created": base_ms + 15000 },
+            "text": "<background-result kind=\"subagent\" sessionID=\"ses-child-anon\" state=\"completed\" description=\"Audit sample module\">\nSummary of findings.\n</background-result>",
+            "description": "Audit sample module"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('msg-synth', 'ses-parent-anon', 'synthetic', 2, ?1, ?1, ?2)",
+            (base_ms + 15000, synthetic_result),
+        )
+        .unwrap();
+
+        // Large in-flight assistant message followed by enough messages to push it past MSG_TAIL_WINDOW
+        let inflight_large = serde_json::json!({
+            "agent": "explore",
+            "model": { "id": "gemini-helium", "providerID": "google", "variant": "default" },
+            "content": [{ "type": "reasoning", "text": padding_reasoning }],
+            "time": { "created": base_ms + 16000, "firstToken": base_ms + 17000 }
+        })
+        .to_string();
+        assert!(inflight_large.len() > 65536);
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('msg-inflight-large', 'ses-child-anon', 'assistant', 3, ?1, ?1, ?2)",
+            (base_ms + 16000, inflight_large),
+        )
+        .unwrap();
+
+        for i in 1..=70 {
+            let ts = base_ms + 20000 + (i as i64) * 100;
+            let filler = serde_json::json!({
+                "agent": "build",
+                "model": { "id": "gemini-helium", "providerID": "google", "variant": "default" },
+                "content": [],
+                "finish": "tool-calls",
+                "cost": 0.01,
+                "tokens": { "input": 100, "output": 10, "reasoning": 5, "cache": { "read": 50, "write": 0 } },
+                "time": { "created": ts, "completed": ts + 50 }
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+                 VALUES (?1, 'ses-parent-anon', 'assistant', ?2, ?3, ?3, ?4)",
+                (format!("msg-filler-{}", i), 10 + i, ts, filler),
+            )
+            .unwrap();
+        }
+
+        // First incremental pass: large completed rows are counted; large in-flight row is tracked
+        let (stats_during, state_during) =
+            parse_opencode_connection_incremental(&conn, None).unwrap();
+        assert_eq!(stats_during.sessions_found, 2);
+        // 0.42 + 1.15 + 0.03 + 70 * 0.01 = 2.30
+        assert!((stats_during.total_cost - 2.30).abs() < 1e-9);
+        assert_eq!(state_during.pending_v2_msg_rowids.len(), 1);
+
+        let carbon = stats_during.model_stats.get("gemini-4-carbon").unwrap();
+        assert_eq!(carbon.in_tokens, 92000);
+        assert_eq!(carbon.out_tokens, 8000); // (800+2200) + (1200+3800)
+        assert_eq!(carbon.cache_read_tokens, 290000);
+
+        // Finalize the large in-flight message in-place (> 65536 bytes)
+        let resolved_large = serde_json::json!({
+            "agent": "explore",
+            "model": { "id": "gemini-helium", "providerID": "google", "variant": "default" },
+            "content": [
+                { "type": "reasoning", "text": padding_reasoning },
+                { "type": "text", "text": padding_text }
+            ],
+            "finish": "stop",
+            "cost": 0.25,
+            "tokens": { "input": 5000, "output": 400, "reasoning": 600, "cache": { "read": 20000, "write": 0 } },
+            "time": { "created": base_ms + 16000, "completed": base_ms + 28000 }
+        })
+        .to_string();
+        assert!(resolved_large.len() > 65536);
+        conn.execute(
+            "UPDATE session_message SET data = ?1, time_updated = ?2 WHERE id = 'msg-inflight-large'",
+            (resolved_large, base_ms + 28000),
+        )
+        .unwrap();
+
+        // Incremental pass must recover the finalized large row and clear pending state
+        let (stats_after, state_after) =
+            parse_opencode_connection_incremental(&conn, Some(&state_during)).unwrap();
+        assert!(state_after.pending_v2_msg_rowids.is_empty());
+        assert!((stats_after.total_cost - 2.55).abs() < 1e-9);
+
+        let helium = stats_after.model_stats.get("gemini-helium").unwrap();
+        assert_eq!(helium.in_tokens, 4000 + 7000 + 5000);
+        assert_eq!(helium.out_tokens, 500 + 1050 + 1000);
+        assert_eq!(helium.cache_read_tokens, 15000 + 3500 + 20000);
+
+        // Must match a fresh cold scan identically
+        let stats_cold = parse_opencode_connection(&conn).unwrap();
+        assert!((stats_after.total_cost - stats_cold.total_cost).abs() < 1e-9);
+        assert_eq!(
+            stats_after
+                .model_stats
+                .get("gemini-4-carbon")
+                .unwrap()
+                .total(),
+            stats_cold
+                .model_stats
+                .get("gemini-4-carbon")
+                .unwrap()
+                .total()
+        );
+        assert_eq!(
+            stats_after
+                .model_stats
+                .get("gemini-helium")
+                .unwrap()
+                .total(),
+            stats_cold.model_stats.get("gemini-helium").unwrap().total()
+        );
+    }
+
+    #[test]
+    fn test_opencode_v2_compaction_messages_counted_and_empty_skipped() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_v2_schema(&conn);
+
+        let base_ms: i64 = 1797850000000;
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, time_created) VALUES ('ses-compact', NULL, ?1)",
+            [base_ms],
+        )
+        .unwrap();
+
+        // Regular assistant turn
+        let assistant = serde_json::json!({
+            "time": { "created": base_ms, "completed": base_ms + 1000 },
+            "agent": "build",
+            "model": { "id": "gemini-helium", "providerID": "google", "variant": "default" },
+            "content": [],
+            "finish": "stop",
+            "cost": 0.10,
+            "tokens": { "input": 1000, "output": 100, "reasoning": 50, "cache": { "read": 5000, "write": 0 } }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('m-asst', 'ses-compact', 'assistant', 1, ?1, ?1, ?2)",
+            (base_ms, assistant),
+        )
+        .unwrap();
+
+        // Older compaction format: status=completed, no cost/tokens/model (must be skipped, no "unknown" entry)
+        let old_compaction = serde_json::json!({
+            "status": "completed",
+            "reason": "auto",
+            "summary": "Anonymized summary of prior session context.",
+            "time": { "created": base_ms + 2000 }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('m-compact-old', 'ses-compact', 'compaction', 2, ?1, ?1, ?2)",
+            (base_ms + 2000, old_compaction),
+        )
+        .unwrap();
+
+        // Newer compaction format: status=completed (no time.completed/finish), with model/cost/tokens
+        let new_compaction = serde_json::json!({
+            "status": "completed",
+            "reason": "auto",
+            "summary": "Anonymized summary with usage metadata.",
+            "model": { "id": "gemini-4-neon", "providerID": "google", "variant": "default" },
+            "cost": 1.25,
+            "tokens": { "input": 400000, "output": 2000, "reasoning": 1000, "cache": { "read": 0, "write": 0 } },
+            "time": { "created": base_ms + 3000 }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('m-compact-new', 'ses-compact', 'compaction', 3, ?1, ?1, ?2)",
+            (base_ms + 3000, new_compaction),
+        )
+        .unwrap();
+
+        // In-flight compaction message (status=running, no tokens/cost yet)
+        let running_compaction = serde_json::json!({
+            "status": "running",
+            "reason": "auto",
+            "time": { "created": base_ms + 4000 }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES ('m-compact-run', 'ses-compact', 'compaction', 4, ?1, ?1, ?2)",
+            (base_ms + 4000, running_compaction),
+        )
+        .unwrap();
+
+        // Push all compaction messages past MSG_TAIL_WINDOW
+        for i in 1..=70 {
+            let ts = base_ms + 10000 + (i as i64) * 100;
+            let filler = serde_json::json!({
+                "time": { "created": ts, "completed": ts + 50 },
+                "agent": "build",
+                "model": { "id": "gemini-helium", "providerID": "google", "variant": "default" },
+                "content": [],
+                "finish": "stop",
+                "cost": 0.01,
+                "tokens": { "input": 100, "output": 10, "reasoning": 0, "cache": { "read": 0, "write": 0 } }
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+                 VALUES (?1, 'ses-compact', 'assistant', ?2, ?3, ?3, ?4)",
+                (format!("m-cfill-{}", i), 10 + i, ts, filler),
+            )
+            .unwrap();
+        }
+
+        let (stats_during, state_during) =
+            parse_opencode_connection_incremental(&conn, None).unwrap();
+        // Only the running compaction should remain pending (completed compaction must NOT stay pending)
+        assert_eq!(state_during.pending_v2_msg_rowids.len(), 1);
+        assert!(!stats_during.model_stats.contains_key("unknown"));
+        // 0.10 + 1.25 + 70 * 0.01 = 2.05
+        assert!((stats_during.total_cost - 2.05).abs() < 1e-9);
+        let neon = stats_during.model_stats.get("gemini-4-neon").unwrap();
+        assert_eq!(neon.in_tokens, 400000);
+        assert_eq!(neon.out_tokens, 3000);
+
+        // Complete the running compaction in-place
+        let finished_compaction = serde_json::json!({
+            "status": "completed",
+            "reason": "auto",
+            "summary": "Completed compaction summary.",
+            "model": { "id": "gemini-4-neon", "providerID": "google", "variant": "default" },
+            "cost": 0.75,
+            "tokens": { "input": 250000, "output": 1500, "reasoning": 500, "cache": { "read": 0, "write": 0 } },
+            "time": { "created": base_ms + 4000 }
+        })
+        .to_string();
+        conn.execute(
+            "UPDATE session_message SET data = ?1 WHERE id = 'm-compact-run'",
+            [finished_compaction],
+        )
+        .unwrap();
+
+        let (stats_after, state_after) =
+            parse_opencode_connection_incremental(&conn, Some(&state_during)).unwrap();
+        assert!(state_after.pending_v2_msg_rowids.is_empty());
+        assert!(!stats_after.model_stats.contains_key("unknown"));
+        assert!((stats_after.total_cost - 2.80).abs() < 1e-9);
+        let neon_after = stats_after.model_stats.get("gemini-4-neon").unwrap();
+        assert_eq!(neon_after.in_tokens, 650000);
+        assert_eq!(neon_after.out_tokens, 5000);
+
+        // Cold scan matches and repeated incremental does not double-count
+        let stats_cold = parse_opencode_connection(&conn).unwrap();
+        assert!((stats_after.total_cost - stats_cold.total_cost).abs() < 1e-9);
+        let (stats_repeat, _) =
+            parse_opencode_connection_incremental(&conn, Some(&state_after)).unwrap();
+        assert!((stats_repeat.total_cost - 2.80).abs() < 1e-9);
     }
 }
